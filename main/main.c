@@ -69,11 +69,13 @@ static void log_heap(const char *label)
 #define EVENT_NIGHT_TOGGLE         (1 << 4)
 #define EVENT_NTP_SYNC             (1 << 5)
 #define EVENT_SNOOZE               (1 << 6)
+#define EVENT_NEXT_PLAYLIST        (1 << 7)
 
 /* Forward declaration — the audio path uses sync_pcf85063_after_ntp() and
  * the implementation lives further down in this file. */
 static void sync_pcf85063_after_ntp(uint32_t timeout_ms);
 static void left_short_click_cb(void *button_handle, void *usr_data);
+static void right_short_click_cb(void *button_handle, void *usr_data);
 
 /* Forward declaration — the audio-start path also kicks off a background
  * NTP sync; full implementation lives further down. */
@@ -81,7 +83,8 @@ static void ntp_sync_task(void *arg);
 static void start_ntp_sync_task(const char *name);
 #define EVENT_BUTTON_MASK          (EVENT_SLEEP_PENDING | EVENT_AUDIO_TOGGLE | \
                                     EVENT_PROVISIONING_REQUEST | EVENT_NEXT_TRACK | \
-                                    EVENT_NIGHT_TOGGLE | EVENT_NTP_SYNC | EVENT_SNOOZE)
+                                    EVENT_NIGHT_TOGGLE | EVENT_NTP_SYNC | \
+                                    EVENT_SNOOZE | EVENT_NEXT_PLAYLIST)
 
 static TaskHandle_t s_main_task = NULL;  /* set at top of app_main() */
 static TaskHandle_t s_ntp_sync_task = NULL;
@@ -98,6 +101,7 @@ static volatile bool s_ignore_wake_button_release = false;
 
 static volatile bool s_audio_playing = false;   /* read by button callbacks AND main loop */
 static volatile bool s_using_fallback_alarm = false;
+static volatile uint8_t s_playlist_banner_ticks = 0; /* briefly display new playlist name after switch */
 static volatile bool s_in_provisioning = false; /* read by button callbacks during captive portal */
 static bool s_rtc_alarm_armed          = false; /* set after arm_pcf85063_alarm_wakeup() */
 typedef enum { WAKE_BTN, WAKE_RTC, WAKE_SYS } wake_kind_t;
@@ -141,9 +145,8 @@ static void serial_test_handle_command(char *line)
         ESP_LOGI("SERIAL_TEST", "simulate LEFT double click (snooze)");
         left_double_click_cb(NULL, NULL);
     } else if (strcasecmp(line, "right") == 0) {
-        ESP_LOGI("SERIAL_TEST", "simulate RIGHT short press (sleep)");
-        if (s_in_provisioning) wifi_provisioning_abort();
-        if (s_main_task) xTaskNotify(s_main_task, EVENT_SLEEP_PENDING, eSetBits);
+        ESP_LOGI("SERIAL_TEST", "simulate RIGHT short press (switch playlist if playing, else sleep)");
+        right_short_click_cb(NULL, NULL);
     } else if (strcasecmp(line, "right_long") == 0) {
         ESP_LOGI("SERIAL_TEST", "simulate RIGHT long press (night toggle)");
         right_long_press_cb(NULL, NULL);
@@ -439,9 +442,11 @@ static const char *audio_failure_station_name(void)
 static void apply_weather_and_indoor(const weather_data_t *w);
 
 #if CONFIG_AUDIO_ENABLE
-/* Fetch /api/esp, apply weather/alarm/indoor UI updates, and start direct
- * streaming via audio_engine. Returns ESP_OK if audio started. */
-static esp_err_t fetch_and_play_track(bool reconnect_wifi, uint32_t fade_in_ms)
+/* Fetch /api/esp (or /api/esp/<id>/next-playlist when switch_playlist=true),
+ * apply weather/alarm/indoor UI updates, and start direct streaming via
+ * audio_engine. Returns ESP_OK if audio started. */
+static esp_err_t fetch_and_play_track(bool reconnect_wifi, uint32_t fade_in_ms,
+                                      bool switch_playlist)
 {
     if (reconnect_wifi && !wifi_is_connected()) {
         clock_screen_set_station_name("Connecting WiFi...");
@@ -454,8 +459,8 @@ static esp_err_t fetch_and_play_track(bool reconnect_wifi, uint32_t fade_in_ms)
         }
     }
 
-    clock_screen_set_station_name("Fetching radio...");
-    esp_err_t fetch_rc = agent_api_fetch();
+    clock_screen_set_station_name(switch_playlist ? "切换歌单..." : "Fetching radio...");
+    esp_err_t fetch_rc = switch_playlist ? agent_api_next_playlist() : agent_api_fetch();
     if (fetch_rc == ESP_ERR_INVALID_STATE) {
         return ESP_ERR_INVALID_STATE; /* cancelled */
     }
@@ -485,7 +490,11 @@ static esp_err_t fetch_and_play_track(bool reconnect_wifi, uint32_t fade_in_ms)
         return ESP_FAIL;
     }
 
-    clock_screen_set_station_name("Starting audio...");
+    if (switch_playlist && trk->station[0]) {
+        clock_screen_set_station_name(trk->station);
+    } else {
+        clock_screen_set_station_name("Starting audio...");
+    }
     esp_err_t play_rc = audio_engine_play_url(trk->url, trk->volume_pct, fade_in_ms);
     if (play_rc != ESP_OK) {
         if (play_rc != ESP_ERR_INVALID_STATE) {
@@ -496,8 +505,15 @@ static esp_err_t fetch_and_play_track(bool reconnect_wifi, uint32_t fade_in_ms)
         return play_rc;
     }
 
-    const char *title = agent_api_get_display_title();
-    clock_screen_set_station_name(title ? title : "Streaming...");
+    if (switch_playlist && trk->station[0]) {
+        /* Show the newly selected playlist name for ~2s, then switch to song title */
+        clock_screen_set_station_name(trk->station);
+        s_playlist_banner_ticks = 2;
+    } else {
+        const char *title = agent_api_get_display_title();
+        clock_screen_set_station_name(title ? title : "Streaming...");
+        s_playlist_banner_ticks = 0;
+    }
     clock_screen_set_audio_indicator(true);
     s_audio_playing = true;
     return ESP_OK;
@@ -518,7 +534,9 @@ static void apply_weather_and_indoor(const weather_data_t *w)
 
 /* ── 右键 (电源) callbacks ─────────────────────────────────────── */
 
-/* 右键 short click: sleep immediately. Aborts captive portal if active. */
+/* 右键 short click:
+ *   - While playing online audio: switch to the next playlist in the server pool.
+ *   - When paused / idle / provisioning: turn screen off & enter deep sleep. */
 static void right_short_click_cb(void *button_handle, void *usr_data)
 {
     if (s_ignore_wake_button_release) {
@@ -526,6 +544,14 @@ static void right_short_click_cb(void *button_handle, void *usr_data)
         ESP_LOGI(TAG, "右键 wake-release consumed (not sleeping again)");
         return;
     }
+#if CONFIG_AUDIO_ENABLE
+    if (s_normal_mode && !s_in_provisioning && !s_using_fallback_alarm &&
+        (s_audio_playing || audio_engine_is_active() || s_net_worker_busy)) {
+        ESP_LOGI(TAG, "右键 short click → switch playlist");
+        if (s_main_task) xTaskNotify(s_main_task, EVENT_NEXT_PLAYLIST, eSetBits);
+        return;
+    }
+#endif
     ESP_LOGI(TAG, "右键 short click → sleep");
     if (s_in_provisioning) {
         wifi_provisioning_abort();
@@ -719,9 +745,10 @@ static void left_double_click_cb(void *button_handle, void *usr_data)
 
 #if CONFIG_AUDIO_ENABLE
 typedef enum {
-    NET_JOB_RTC_ALARM = 1,
-    NET_JOB_PLAY      = 2,
-    NET_JOB_NEXT      = 3,
+    NET_JOB_RTC_ALARM     = 1,
+    NET_JOB_PLAY          = 2,
+    NET_JOB_NEXT          = 3,
+    NET_JOB_NEXT_PLAYLIST = 4,
 } net_job_kind_t;
 
 static volatile bool s_worker_cancel = false;
@@ -841,12 +868,19 @@ static void net_worker_task(void *arg)
             }
         }
     } else if (job == NET_JOB_PLAY) {
-        fetch_and_play_track(true, 150);
+        fetch_and_play_track(true, 150, false);
     } else if (job == NET_JOB_NEXT) {
         audio_engine_stop(true);
         s_audio_playing = false;
+        s_playlist_banner_ticks = 0;
         clock_screen_set_station_name("Next song...");
-        fetch_and_play_track(true, 150);
+        fetch_and_play_track(true, 150, false);
+    } else if (job == NET_JOB_NEXT_PLAYLIST) {
+        audio_engine_stop(true);
+        s_audio_playing = false;
+        s_playlist_banner_ticks = 0;
+        clock_screen_set_station_name("切换歌单...");
+        fetch_and_play_track(true, 150, true);
     }
 
 done:
@@ -903,6 +937,35 @@ static void do_factory_reset(void)
      * tears the port down. */
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
+}
+
+static void populate_offline_right_panel(void)
+{
+    agent_config_t acfg_alarm;
+    bool agent_on = (agent_config_load(&acfg_alarm) == ESP_OK && acfg_alarm.enabled);
+    if (agent_on) {
+#if CONFIG_PCF85063_ENABLE
+        if (pcf85063_is_present()) {
+            pcf85063_alarm_t al;
+            if (pcf85063_read_alarm(&al) == ESP_OK && al.enable
+                && al.hour != PCF85063_ALARM_DISABLE
+                && al.minute != PCF85063_ALARM_DISABLE) {
+                /* PCF85063 stores alarm in UTC; convert to CST for display */
+                int display_h = ((int)al.hour + 8) % 24;
+                clock_screen_set_alarm_time(display_h, al.minute);
+            } else {
+                clock_screen_set_alarm_off();
+            }
+        } else {
+            clock_screen_set_alarm_off();
+        }
+#else
+        clock_screen_set_alarm_off();
+#endif
+        clock_screen_show_button_hint();
+    } else {
+        clock_screen_show_button_hint_agent_off();
+    }
 }
 
 void app_main(void)
@@ -1077,6 +1140,13 @@ void app_main(void)
 
     if (has_creds) {
         ESP_ERROR_CHECK(ui_wrapper_init());
+        /* Populate right-side alarm & button hint BEFORE the very first OLED
+         * frame so the screen lights up with complete UI immediately; slow
+         * sensor readings (SHTC3 indoor temp/humidity) fill in lazily in the
+         * main loop without blocking button presses. */
+        if (!clock_screen_is_night_time() && s_wake_kind != WAKE_RTC) {
+            populate_offline_right_panel();
+        }
     } else {
         uint8_t mac[6];
         esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -1114,58 +1184,10 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(10));
     int64_t t8 = esp_timer_get_time();
 
-    /* Consume the physical press which caused a button wake. Normally the key
-     * is released within a few hundred milliseconds, before iot_button starts.
-     * If it is still held after the timeout, the callback guard above consumes
-     * the eventual release instead of treating it as a new sleep request. */
-    if (s_wake_kind == WAKE_BTN) {
-        int waited_ms = 0;
-        while (gpio_get_level(CONFIG_WAKEUP_GPIO) == 0 && waited_ms < 1500) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            waited_ms += 10;
-        }
-        if (gpio_get_level(CONFIG_WAKEUP_GPIO) != 0) {
-            vTaskDelay(pdMS_TO_TICKS(30));  /* release debounce */
-            s_ignore_wake_button_release = false;
-            ESP_LOGI(TAG, "Wake button released after %d ms", waited_ms);
-        } else {
-            ESP_LOGW(TAG, "Wake button still held after %d ms; release will be consumed",
-                     waited_ms);
-        }
-    }
-
-    // ── 右键 (电源) (wake / sleep / night toggle / factory reset) ──
+    // ── 左键 (媒体) init FIRST so play/pause is ready immediately on display_on ──
     {
         button_config_t btn_cfg = {
-            .short_press_time = 300,
-            .long_press_time = 2000,  /* 2s hold, fires on threshold before release */
-        };
-        button_gpio_config_t gpio_cfg = {
-            .gpio_num = CONFIG_RIGHT_BUTTON_GPIO,
-            .active_level = 0,
-            .enable_power_save = false,
-        };
-        esp_err_t err = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &g_btn_right);
-        if (err == ESP_OK) {
-            iot_button_register_cb(g_btn_right, BUTTON_SINGLE_CLICK, NULL,
-                                   right_short_click_cb, NULL);
-            iot_button_register_cb(g_btn_right, BUTTON_LONG_PRESS_START, NULL,
-                                   right_long_press_cb, NULL);
-            button_event_args_t triple_args = { .multiple_clicks.clicks = 3 };
-            iot_button_register_cb(g_btn_right, BUTTON_MULTIPLE_CLICK, &triple_args,
-                                   right_triple_click_cb, NULL);
-            ESP_LOGI(TAG, "右键 on IO%d (short=sleep, long=night, triple=reset)",
-                     CONFIG_RIGHT_BUTTON_GPIO);
-        } else {
-            ESP_LOGE(TAG, "右键 init failed on IO%d: %s",
-                     CONFIG_RIGHT_BUTTON_GPIO, esp_err_to_name(err));
-        }
-    }
-
-    // ── 左键 (媒体) (play/pause / next track) ──
-    {
-        button_config_t btn_cfg = {
-            .short_press_time = 300,
+            .short_press_time = 200,
             .long_press_time = 800,
         };
         button_gpio_config_t gpio_cfg = {
@@ -1186,6 +1208,65 @@ void app_main(void)
         } else {
             ESP_LOGE(TAG, "左键 init failed on IO%d: %s",
                      CONFIG_LEFT_BUTTON_GPIO, esp_err_to_name(err));
+        }
+    }
+
+    /* Consume the physical press which caused a button wake.
+     * IMPORTANT: Explicitly re-enable digital input + internal pull-up on
+     * CONFIG_WAKEUP_GPIO BEFORE polling gpio_get_level(). On ESP32-C3 after
+     * deep-sleep wakeup + gpio_wakeup_disable(), the input buffer (fun_ie)
+     * is disabled so gpio_get_level() otherwise reads 0 forever and stalls
+     * boot for the full 1500ms timeout! */
+    if (s_wake_kind == WAKE_BTN) {
+        gpio_config_t wake_in_cfg = {
+            .pin_bit_mask = (1ULL << CONFIG_WAKEUP_GPIO),
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&wake_in_cfg);
+
+        int waited_ms = 0;
+        while (gpio_get_level(CONFIG_WAKEUP_GPIO) == 0 && waited_ms < 1500) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            waited_ms += 10;
+        }
+        if (gpio_get_level(CONFIG_WAKEUP_GPIO) != 0) {
+            if (waited_ms > 0) vTaskDelay(pdMS_TO_TICKS(20));  /* release debounce */
+            s_ignore_wake_button_release = false;
+            ESP_LOGI(TAG, "Wake button released after %d ms", waited_ms);
+        } else {
+            ESP_LOGW(TAG, "Wake button still held after %d ms; release will be consumed",
+                     waited_ms);
+        }
+    }
+
+    // ── 右键 (电源) (wake / switch playlist / sleep / night toggle / factory reset) ──
+    {
+        button_config_t btn_cfg = {
+            .short_press_time = 250,
+            .long_press_time = 2000,  /* 2s hold, fires on threshold before release */
+        };
+        button_gpio_config_t gpio_cfg = {
+            .gpio_num = CONFIG_RIGHT_BUTTON_GPIO,
+            .active_level = 0,
+            .enable_power_save = false,
+        };
+        esp_err_t err = iot_button_new_gpio_device(&btn_cfg, &gpio_cfg, &g_btn_right);
+        if (err == ESP_OK) {
+            iot_button_register_cb(g_btn_right, BUTTON_SINGLE_CLICK, NULL,
+                                   right_short_click_cb, NULL);
+            iot_button_register_cb(g_btn_right, BUTTON_LONG_PRESS_START, NULL,
+                                   right_long_press_cb, NULL);
+            button_event_args_t triple_args = { .multiple_clicks.clicks = 3 };
+            iot_button_register_cb(g_btn_right, BUTTON_MULTIPLE_CLICK, &triple_args,
+                                   right_triple_click_cb, NULL);
+            ESP_LOGI(TAG, "右键 on IO%d (short=switch playlist/sleep, long=night, triple=reset)",
+                     CONFIG_RIGHT_BUTTON_GPIO);
+        } else {
+            ESP_LOGE(TAG, "右键 init failed on IO%d: %s",
+                     CONFIG_RIGHT_BUTTON_GPIO, esp_err_to_name(err));
         }
     }
 
@@ -1227,22 +1308,10 @@ void app_main(void)
     }
 #endif
 
-    /* Read indoor sensor on every wake (for no-network display fallback).
-     * The SHTC3 may need up to ~1 s to start ACKing after power-up — a
-     * single read at +700 ms reliably fails on cold boot, leaving the
-     * no-network weather_label stuck at "". Retry once after a short
-     * delay so the value lands on screen without waiting for the 60 s
-     * poll. The 800 ms cost is negligible vs the 1800 s active window. */
-    float s_indoor_t = NAN, s_indoor_h = NAN;
-    read_indoor_env(&s_indoor_t, &s_indoor_h);
-    if (isnan(s_indoor_t)) {
-        vTaskDelay(pdMS_TO_TICKS(800));
-        read_indoor_env(&s_indoor_t, &s_indoor_h);
-        if (!isnan(s_indoor_t)) {
-            ESP_LOGI(TAG, "Indoor sensor retry succeeded after warm-up delay");
-        }
-    }
-
+    /* Do NOT block boot on SHTC3 warm-up (previously up to 800ms delay before
+     * entering the main loop). Buttons are already armed and the right-side UI
+     * is already visible on frame 0; indoor temp/humidity will be polled
+     * lazily inside the main loop without delaying Left-button playback. */
     if (!clock_screen_is_night_time()) {
         /* First-boot provisioning: if NVS has no creds (and the user hasn't
          * disabled auto-provisioning in menuconfig), run the SoftAP captive
@@ -1278,54 +1347,13 @@ void app_main(void)
         /* ── Networking: only RTC alarm goes online. ────────────── */
 
         if (s_wake_kind != WAKE_RTC) {
-            /* ── No network: show indoor env; alarm only when agent enabled ── */
-            ESP_LOGI(TAG, "No-network display (wake=%d)", s_wake_kind);
-            clock_screen_set_indoor_full(s_indoor_t, s_indoor_h);
-            {
-                agent_config_t acfg_alarm;
-                bool agent_on = (agent_config_load(&acfg_alarm) == ESP_OK && acfg_alarm.enabled);
-                if (agent_on) {
-#if CONFIG_PCF85063_ENABLE
-                    if (pcf85063_is_present()) {
-                        pcf85063_alarm_t al;
-                        if (pcf85063_read_alarm(&al) == ESP_OK && al.enable
-                            && al.hour != PCF85063_ALARM_DISABLE
-                            && al.minute != PCF85063_ALARM_DISABLE) {
-                            /* PCF85063 stores alarm in UTC; convert to CST for display */
-                            int display_h = ((int)al.hour + 8) % 24;
-                            clock_screen_set_alarm_time(display_h, al.minute);
-                        } else {
-                            /* Agent on, chip present, but RTC alarm is either
-                             * disabled, read failed, or sentinel field set.
-                             * Show "闹铃关闭" so the user can distinguish
-                             * "no alarm configured" from "no network". We
-                             * still don't fall back to CONFIG defaults —
-                             * the alarm text always comes from the server,
-                             * never from menuconfig. */
-                            clock_screen_set_alarm_off();
-                        }
-                    } else {
-                        /* Agent on, but PCF85063 absent on I2C bus. */
-                        clock_screen_set_alarm_off();
-                    }
-#else
-                    /* Agent on, PCF85063 driver disabled in sdkconfig. */
-                    clock_screen_set_alarm_off();
-#endif
-                }
-                if (agent_on) {
-                    clock_screen_show_button_hint();
-                } else {
-                    clock_screen_show_button_hint_agent_off();
-                }
-            }
+            ESP_LOGI(TAG, "No-network display ready immediately (wake=%d)", s_wake_kind);
         } else {
             /* ── RTC alarm wake: dispatch async Wi-Fi + API + audio worker ──
              * Runs off the main task so buttons (sleep / stop / snooze) stay
              * immediately responsive even during 30s Wi-Fi or buffer waits. */
 #if CONFIG_AUDIO_ENABLE
             if (s_normal_mode) {
-                clock_screen_set_indoor_full(s_indoor_t, s_indoor_h);
                 start_net_worker(NET_JOB_RTC_ALARM);
             }
 #endif
@@ -1360,9 +1388,13 @@ void app_main(void)
     ESP_LOGI(TAG, "Running for %d seconds before sleep, button wakes", CONFIG_ACTIVE_DURATION_SECS);
 
     // ── Main loop: event-driven with 1s tick timeout ──
+    bool indoor_loaded = false;
     for (uint32_t tick = 0; tick < (uint32_t)CONFIG_ACTIVE_DURATION_SECS; tick++) {
         uint32_t notified = 0;
-        xTaskNotifyWait(0, EVENT_BUTTON_MASK, &notified, pdMS_TO_TICKS(1000));
+        /* On tick 0, check immediately (0ms wait) for any button pressed during
+         * boot so playback starts without waiting for the first 1s tick. */
+        TickType_t wait_ticks = (tick == 0) ? 0 : pdMS_TO_TICKS(1000);
+        xTaskNotifyWait(0, EVENT_BUTTON_MASK, &notified, wait_ticks);
 
 #if CONFIG_AUDIO_ENABLE && CONFIG_BLE_LIGHT_ENABLE
         update_ble_light_status();
@@ -1418,7 +1450,9 @@ void app_main(void)
                 clock_screen_set_station_name("Stopped");
                 s_audio_playing = false;
                 s_using_fallback_alarm = false;
+                s_playlist_banner_ticks = 0;
             } else {
+                clock_screen_set_station_name(wifi_is_connected() ? "获取歌单..." : "连接WiFi...");
                 start_net_worker(NET_JOB_PLAY);
             }
         }
@@ -1434,7 +1468,27 @@ void app_main(void)
                 cancel_net_worker();
             }
             s_using_fallback_alarm = false;
+            s_playlist_banner_ticks = 0;
             start_net_worker(NET_JOB_NEXT);
+        }
+
+        /* 右键 short press while playing → switch to next playlist in pool */
+        if (notified & EVENT_NEXT_PLAYLIST) {
+            ESP_LOGI(TAG, "Switch playlist requested");
+            if (s_net_worker_busy) {
+                cancel_net_worker();
+            }
+            s_using_fallback_alarm = false;
+            s_playlist_banner_ticks = 0;
+            start_net_worker(NET_JOB_NEXT_PLAYLIST);
+        }
+
+        /* After showing the new playlist name for ~2s, switch label to the song title */
+        if (s_playlist_banner_ticks > 0 && s_audio_playing && !s_net_worker_busy) {
+            if (--s_playlist_banner_ticks == 0) {
+                const char *title = agent_api_get_display_title();
+                if (title) clock_screen_set_station_name(title);
+            }
         }
 
         /* Deterministic auto-advance via audio_engine state machine */
@@ -1456,15 +1510,20 @@ void app_main(void)
         }
 #endif
 
-        /* Refresh indoor temp every 60s — room T/RH time constant is
-         * minutes, no perceptual benefit from faster updates; combined
-         * with the SHTC3 SLEEP-between-reads change this drops average
-         * sensor current to ~0.13 µA. */
-        if (tick % 60 == 0) {
+        /* Lazy indoor SHTC3 poll: try on initial ticks until first valid reading
+         * lands (non-blocking — button presses are handled above first), then
+         * refresh every 60s to keep sensor average current ~0.13 uA. */
+        if (s_normal_mode && !notified && ((!indoor_loaded && tick <= 3) || (tick > 0 && tick % 60 == 0))) {
             float t = 0, h = 0;
             if (shtc3_read(&t, &h)) {
+                indoor_loaded = true;
                 agent_api_set_indoor_env(t, h);
-                clock_screen_set_indoor_env(t, h);
+                const weather_data_t *w = agent_api_get_weather();
+                if (w && w->valid) {
+                    clock_screen_set_indoor_env(t, h);
+                } else {
+                    clock_screen_set_indoor_full(t, h);
+                }
             }
         }
 

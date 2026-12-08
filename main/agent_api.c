@@ -92,7 +92,7 @@ static void ensure_agent_config(void)
              s_agent.enabled ? "enabled" : "disabled", s_agent.host);
 }
 
-static void build_api_url(char *out, size_t out_size)
+static void build_api_url(char *out, size_t out_size, const char *suffix)
 {
     if (isnan(s_indoor_t)) {
         float t, h;
@@ -112,9 +112,9 @@ static void build_api_url(char *out, size_t out_size)
                         off > 0 ? '&' : '?', s_indoor_t, s_indoor_h);
     }
 
-    snprintf(out, out_size, "http://%s:%d%s/%s%s",
+    snprintf(out, out_size, "http://%s:%d%s/%s%s%s",
              s_agent.host, AGENT_API_PORT, AGENT_API_PATH,
-             wifi_get_device_id(), qs);
+             wifi_get_device_id(), suffix ? suffix : "", qs);
 }
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
@@ -336,7 +336,7 @@ static void parse_alarm(const cJSON *root)
              h, m, s_alarm.weekend_saturday, s_alarm.weekend_sunday);
 }
 
-esp_err_t agent_api_fetch(void)
+static esp_err_t agent_api_fetch_endpoint(const char *suffix)
 {
     ensure_agent_config();
     if (!s_agent.enabled) {
@@ -344,7 +344,7 @@ esp_err_t agent_api_fetch(void)
     }
 
     char url[384];
-    build_api_url(url, sizeof(url));
+    build_api_url(url, sizeof(url), suffix);
     ESP_LOGI(TAG, "GET %s", url);
 
     cJSON *root = NULL;
@@ -412,6 +412,16 @@ esp_err_t agent_api_fetch(void)
     parse_alarm(root);
     cJSON_Delete(root);
     return ESP_OK;
+}
+
+esp_err_t agent_api_fetch(void)
+{
+    return agent_api_fetch_endpoint("");
+}
+
+esp_err_t agent_api_next_playlist(void)
+{
+    return agent_api_fetch_endpoint("/next-playlist");
 }
 
 const weather_data_t *agent_api_get_weather(void)

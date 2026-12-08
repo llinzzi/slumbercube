@@ -24,6 +24,10 @@ esp_err_t lvgl_adapter_start_task(void);
 void lvgl_adapter_lock(void);
 void lvgl_adapter_unlock(void);
 
+/* Wake the LVGL refresh task immediately after mutating UI widgets so the
+ * OLED reflects button feedback within ~10ms instead of waiting up to 200ms. */
+void lvgl_adapter_wake(void);
+
 /**
  * @brief Stop the refresh worker before releasing UI-owned buffers.
  */

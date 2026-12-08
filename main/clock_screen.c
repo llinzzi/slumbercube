@@ -443,6 +443,7 @@ void clock_screen_set_station_name(const char *name)
     }
     lv_obj_clear_flag(station_label, LV_OBJ_FLAG_HIDDEN);
     lvgl_adapter_unlock();
+    lvgl_adapter_wake();
 }
 
 void clock_screen_set_audio_indicator(bool on)
@@ -536,6 +537,7 @@ void clock_screen_show_button_hint(void)
     lv_label_set_text(station_label, "按左键播放");
     lv_obj_clear_flag(station_label, LV_OBJ_FLAG_HIDDEN);
     lvgl_adapter_unlock();
+    lvgl_adapter_wake();
 }
 
 void clock_screen_show_button_hint_agent_off(void)
@@ -549,6 +551,7 @@ void clock_screen_show_button_hint_agent_off(void)
     lv_label_set_text(station_label, "左键同步时间 · 右键睡眠");
     lv_obj_clear_flag(station_label, LV_OBJ_FLAG_HIDDEN);
     lvgl_adapter_unlock();
+    lvgl_adapter_wake();
 }
 
 void clock_screen_set_data(const weather_data_t *data)

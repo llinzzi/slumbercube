@@ -74,6 +74,11 @@ void agent_api_clear_cancel(void);
  */
 esp_err_t agent_api_fetch(void);
 
+/* Switch to the next playlist in the server's active pool via
+ * GET http://{host}:3000/api/esp/{device_id}/next-playlist and parse the
+ * returned track/weather/alarm payload identically to agent_api_fetch(). */
+esp_err_t agent_api_next_playlist(void);
+
 const weather_data_t *agent_api_get_weather(void);
 const agent_alarm_t  *agent_api_get_alarm(void);
 const agent_track_t  *agent_api_get_track(void);

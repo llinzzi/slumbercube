@@ -272,7 +272,17 @@ static void lvgl_task(void *arg)
                 next_delay_ms = lv_next;
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(next_delay_ms));
+        /* Interruptible sleep: wakes early on lvgl_adapter_wake() for instant
+         * button/UI feedback while staying at 200ms idle cadence otherwise. */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(next_delay_ms));
+    }
+}
+
+void lvgl_adapter_wake(void)
+{
+    TaskHandle_t task = g_lvgl_task_handle;
+    if (task) {
+        xTaskNotifyGive(task);
     }
 }
 
