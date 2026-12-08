@@ -30,6 +30,10 @@ menu "SlumberCube Configuration"
             int "Auto-wakeup minute (0-59)"
             range 0 59
             default 50
+        config SNOOZE_DURATION_MINS
+            int "Snooze duration on left double-click (minutes)"
+            range 1 30
+            default 10
     endmenu
 
     menu "GPIO Pin Configuration"
@@ -171,6 +175,13 @@ menu "SlumberCube Configuration"
               which ones ACK. Use to confirm whether PCF85063 / SHTC3 are
               physically present on the shared I²C bus. Disable (default) in
               production.
+        config SERIAL_TEST_COMMANDS
+            bool "Enable USB serial test command task (debug)"
+            default y
+            help
+              Starts a 3KB-stack background task listening on USB Serial/JTAG
+              for 'left'/'right'/'help' test commands. Disable in production
+              to save RAM and close the unauthenticated serial control path.
     endmenu
 
     menu "SHTC3 Sensor Configuration"

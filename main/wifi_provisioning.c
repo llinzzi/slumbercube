@@ -17,6 +17,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_http_server.h"
+#include "cJSON.h"
 
 /* lwIP BSD sockets — for the DNS redirect task on UDP/53. */
 #include "lwip/sockets.h"
@@ -241,10 +242,11 @@ static const char INDEX_HTML[] =
 "<div id=msg class=msg></div>"
 "</form></div>"
 "<script>"
+"function escH(s){return String(s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}"
 "async function load(){const r=await fetch('/scan');let a=[];try{a=await r.json();}catch(e){console.warn('/scan parse failed',e);}"
 "if(!Array.isArray(a))a=[];"
 "const s=document.getElementById('ssid');"
-"const opts=a.map(n=>`<option value=\"${n.ssid.replace(/\"/g,'&quot;')}\">${n.ssid} (${n.rssi}dBm)</option>`).join('');"
+"const opts=a.map(n=>`<option value=\"${escH(n.ssid)}\">${escH(n.ssid)} (${n.rssi}dBm)</option>`).join('');"
 "s.innerHTML=opts+(opts?'<option value=\"\">(隐藏网络)</option>':'<option value=\"\">(未扫到网络 — 手动输入)</option>');}"
 "load();"
 "const cb=document.getElementById('agent'),hi=document.getElementById('host'),tg=document.getElementById('tg');"
@@ -349,15 +351,16 @@ static esp_err_t scan_handler(httpd_req_t *req)
         ESP_LOGI(TAG, "  AP[%u]: ssid='%s' rssi=%d auth=%d",
                  i, records[i].ssid, records[i].rssi, records[i].authmode);
 
-        /* JSON-escape the SSID. */
+        /* JSON-escape the SSID (quotes, backslashes, and control chars). */
         char esc[80];
         size_t eo = 0;
         for (int j = 0; records[i].ssid[j] && eo < sizeof(esc) - 2; j++) {
-            char ch = records[i].ssid[j];
+            unsigned char ch = (unsigned char)records[i].ssid[j];
+            if (ch < 0x20) continue;
             if (ch == '"' || ch == '\\') {
                 esc[eo++] = '\\';
             }
-            esc[eo++] = ch;
+            esc[eo++] = (char)ch;
         }
         esc[eo] = 0;
 
@@ -384,14 +387,10 @@ static esp_err_t scan_handler(httpd_req_t *req)
     return send_ret;
 }
 
-/* Minimal JSON parser for {"ssid":"X","pass":"Y","agent":<bool>,"host":"Z"}.
- * Avoids pulling in cJSON to keep heap pressure low during provisioning.
- * Returns ESP_OK on success; outputs are NUL-terminated and bounded by the
- * supplied sizes.
- *
- *   out_agent  : defaults to false if "agent" key is missing
- *   out_host   : NUL-terminated; leading/trailing whitespace stripped
- *                (SSID/pass keep their whitespace — see test_wifi_creds.c) */
+/* Parse {"ssid":"X","pass":"Y","agent":<bool|1>,"host":"Z"} using cJSON.
+ * Safely handles arbitrary escaped characters, Unicode, and passwords that
+ * contain JSON key substrings. Preserves exact semantics tested in
+ * tests/test_wifi_creds.c and tests/test_agent_config.c. */
 static esp_err_t parse_provisioning_post(const char *body, size_t body_len,
                                          char *out_ssid, size_t ssid_size,
                                          char *out_pass, size_t pass_size,
@@ -400,86 +399,55 @@ static esp_err_t parse_provisioning_post(const char *body, size_t body_len,
 {
     if (body == NULL || body_len == 0) return ESP_ERR_INVALID_ARG;
     if (out_agent) *out_agent = false;
-    if (out_host) out_host[0] = '\0';
+    if (out_host && host_size > 0) out_host[0] = '\0';
 
-    const char *p = body;
-    const char *end = body + body_len;
+    cJSON *root = cJSON_ParseWithLength(body, body_len);
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
 
-    /* Find required "ssid" / "pass" keys. The agent fields are optional. */
-    const char *ssid_key  = strstr(p, "\"ssid\"");
-    const char *pass_key  = strstr(p, "\"pass\"");
-    if (!ssid_key || !pass_key) return ESP_ERR_INVALID_ARG;
+    const cJSON *j_ssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+    const cJSON *j_pass = cJSON_GetObjectItemCaseSensitive(root, "pass");
+    if (!cJSON_IsString(j_ssid) || !j_ssid->valuestring || j_ssid->valuestring[0] == '\0' ||
+        !cJSON_IsString(j_pass) || !j_pass->valuestring) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
 
-    /* Helper to extract the value following a key. */
-    #define EXTRACT(key_ptr, out, out_size)                                       \
-        do {                                                                      \
-            const char *colon = strchr(key_ptr, ':');                            \
-            if (!colon) return ESP_ERR_INVALID_ARG;                              \
-            colon++;                                                              \
-            while (colon < end && (*colon == ' ' || *colon == '\t')) colon++;     \
-            if (colon >= end || *colon != '"') return ESP_ERR_INVALID_ARG;       \
-            colon++;                                                              \
-            size_t oi = 0;                                                        \
-            while (colon < end && *colon != '"' && oi < (out_size) - 1) {        \
-                if (*colon == '\\' && colon + 1 < end) colon++;                   \
-                (out)[oi++] = *colon++;                                           \
-            }                                                                     \
-            (out)[oi] = '\0';                                                     \
-        } while (0)
+    strncpy(out_ssid, j_ssid->valuestring, ssid_size - 1);
+    out_ssid[ssid_size - 1] = '\0';
+    strncpy(out_pass, j_pass->valuestring, pass_size - 1);
+    out_pass[pass_size - 1] = '\0';
 
-    EXTRACT(ssid_key, out_ssid, ssid_size);
-    EXTRACT(pass_key, out_pass, pass_size);
-    #undef EXTRACT
-
-    if (out_ssid[0] == '\0') return ESP_ERR_INVALID_ARG;
-
-    /* Optional: "agent":<bool|int|"on">. Accepts the JSON literals true/false,
-     * the integer 1, and the HTML form-encoded string "on". Anything else
-     * (including a missing key) leaves *out_agent at its false default. */
     if (out_agent) {
-        const char *agent_key = strstr(p, "\"agent\"");
-        if (agent_key) {
-            const char *colon = strchr(agent_key, ':');
-            if (colon) {
-                colon++;
-                while (colon < end && (*colon == ' ' || *colon == '\t')) colon++;
-                if (colon < end && (*colon == 't' || *colon == '1')) {
-                    *out_agent = true;
-                }
-                /* 'f' / '0' / '"on"' with leading quote → leave at false. */
+        const cJSON *j_agent = cJSON_GetObjectItemCaseSensitive(root, "agent");
+        if (cJSON_IsBool(j_agent)) {
+            *out_agent = cJSON_IsTrue(j_agent);
+        } else if (cJSON_IsNumber(j_agent)) {
+            *out_agent = (j_agent->valueint == 1);
+        }
+    }
+
+    if (out_host && host_size > 0) {
+        const cJSON *j_host = cJSON_GetObjectItemCaseSensitive(root, "host");
+        if (j_host != NULL) {
+            if (!cJSON_IsString(j_host) || !j_host->valuestring) {
+                cJSON_Delete(root);
+                return ESP_ERR_INVALID_ARG;
+            }
+            const char *s = j_host->valuestring;
+            while (*s == ' ' || *s == '\t') s++;
+            strncpy(out_host, s, host_size - 1);
+            out_host[host_size - 1] = '\0';
+            size_t len = strlen(out_host);
+            while (len > 0 && (out_host[len - 1] == ' ' || out_host[len - 1] == '\t')) {
+                out_host[--len] = '\0';
             }
         }
     }
 
-    /* Optional: "host":"<bare host>". Strip leading/trailing whitespace so a
-     * stray space doesn't make esp_http_client fail with a malformed URL. */
-    if (out_host) {
-        const char *host_key = strstr(p, "\"host\"");
-        if (host_key) {
-            const char *colon = strchr(host_key, ':');
-            if (!colon) return ESP_ERR_INVALID_ARG;
-            colon++;
-            while (colon < end && (*colon == ' ' || *colon == '\t')) colon++;
-            if (colon >= end || *colon != '"') return ESP_ERR_INVALID_ARG;
-            colon++;
-
-            /* Skip leading whitespace inside the value. */
-            while (colon < end && (*colon == ' ' || *colon == '\t')) colon++;
-
-            size_t oi = 0;
-            while (colon < end && *colon != '"' && oi < host_size - 1) {
-                if (*colon == '\\' && colon + 1 < end) colon++;
-                out_host[oi++] = *colon++;
-            }
-            out_host[oi] = '\0';
-
-            /* Trim trailing whitespace. */
-            while (oi > 0 && (out_host[oi - 1] == ' ' || out_host[oi - 1] == '\t')) {
-                out_host[--oi] = '\0';
-            }
-        }
-    }
-
+    cJSON_Delete(root);
     return ESP_OK;
 }
 

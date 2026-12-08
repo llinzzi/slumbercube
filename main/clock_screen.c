@@ -51,6 +51,59 @@ static bool s_ble_indicator_phase = false;
 static const weather_data_t *weather = NULL;
 static bool night_mode = false;
 static int8_t s_night_override = -1;  /* -1=auto, 0=force day, 1=force night */
+static int s_last_day_hm = -1;        /* last HH*60+MM rendered in day mode */
+static int s_last_night_min = -1;     /* last minute rendered in night mode */
+static bool s_last_night_ind = false;
+
+/* ── Lazy night-mode canvas lifecycle (~8.2KB RAM reclaimed in day mode) ── */
+static bool ensure_night_canvas(void)
+{
+    if (canvas && canvas_buf) return true;
+    if (!container) return false;
+
+    canvas_buf = heap_caps_calloc(1, CANVAS_BUF_BYTES, MALLOC_CAP_8BIT);
+    if (!canvas_buf) {
+        ESP_LOGE(TAG, "OOM for packed I4 night canvas buffer");
+        return false;
+    }
+    if (lv_draw_buf_init(&canvas_draw_buf, CANVAS_W, CANVAS_H,
+                         LV_COLOR_FORMAT_I4, CANVAS_STRIDE,
+                         canvas_buf, CANVAS_BUF_BYTES) != LV_RESULT_OK) {
+        ESP_LOGE(TAG, "Failed to initialize packed I4 canvas buffer");
+        heap_caps_free(canvas_buf);
+        canvas_buf = NULL;
+        return false;
+    }
+    canvas_pixels = lv_draw_buf_goto_xy(&canvas_draw_buf, 0, 0);
+    memset(canvas_pixels, 0, CANVAS_PIXEL_BYTES);
+
+    canvas = lv_canvas_create(container);
+    lv_canvas_set_draw_buf(canvas, &canvas_draw_buf);
+    for (uint8_t i = 0; i < CANVAS_PALETTE_ENTRIES; i++) {
+        uint8_t gray = i * 0x11;
+        lv_canvas_set_palette(canvas, i,
+                              lv_color_to_32(lv_color_make(gray, gray, gray),
+                                             LV_OPA_COVER));
+    }
+    lv_obj_set_pos(canvas, 0, 0);
+    lv_obj_move_background(canvas);
+    s_last_night_min = -1;
+    return true;
+}
+
+static void release_night_canvas(void)
+{
+    if (canvas) {
+        lv_obj_delete(canvas);
+        canvas = NULL;
+    }
+    if (canvas_buf) {
+        heap_caps_free(canvas_buf);
+        canvas_buf = NULL;
+        canvas_pixels = NULL;
+    }
+    s_last_night_min = -1;
+}
 
 /* ── Canvas drawing helpers ── */
 
@@ -93,23 +146,23 @@ static void draw_line(int x0, int y0, int x1, int y1, uint8_t gray)
 
 static void draw_chart(void)
 {
-    if (!canvas || !canvas_buf || !weather || !weather->valid || weather->count < 1) return;
+    if (!weather || !weather->valid || weather->count < 1) return;
     /* Night mode: canvas shows the dim clock, not the weather chart.
      * Don't overwrite — avoids the 10s flicker (set_indoor_env triggers
      * draw_chart every ~10s but night clock draws every 1s). */
     if (night_mode) return;
-
-    clear_canvas();
 
     /* ── Left: Time ── */
     time_t now = time(NULL);
     struct tm tm_now = {0};
     localtime_r(&now, &tm_now);
     {
+        int hm = tm_now.tm_hour * 60 + tm_now.tm_min;
         char buf[8];
         snprintf(buf, sizeof(buf), "%02d:%02d",
                  (unsigned char)tm_now.tm_hour, (unsigned char)tm_now.tm_min);
         lv_label_set_text(time_label, buf);
+        s_last_day_hm = hm;
     }
     /* ── Right: Weather (current condition + indoor temp in parens) ── */
     {
@@ -135,11 +188,6 @@ static void draw_chart(void)
                  weather->daily[0].low, weather->daily[0].high);
         lv_label_set_text(temp_label, buf);
     }
-
-    /* Bottom-left small decorative corner */
-    draw_pixel(1, CANVAS_H - 2, COL_SEP);
-    draw_pixel(2, CANVAS_H - 2, COL_SEP);
-    draw_pixel(1, CANVAS_H - 3, COL_SEP);
 }
 
 /* ── 7-segment digit drawing for night mode (1px-wide strokes) ── */
@@ -200,7 +248,7 @@ static void draw_seg7_digit(int ox, int oy, int digit, uint8_t gray)
 
 static void draw_night_clock(void)
 {
-    if (!canvas || !canvas_buf) return;
+    if (!ensure_night_canvas()) return;
 
     time_t now = time(NULL);
     struct tm tm_now = {0};
@@ -211,20 +259,26 @@ static void draw_night_clock(void)
     int m1 = tm_now.tm_min % 10;
 
     /* Night clock only shows HH:MM — redraw once per minute instead of
-     * every second. The per-second full-canvas memset + seg7 draw + grid
-     * mask + SPI flush was ~16K CPU iterations and a full 8KB DMA transfer
-     * each tick, starving lower-priority I2S DMA and causing audio stutter. */
-    static int last_minute = -1;
-    static bool last_indicator = false;
-    if (tm_now.tm_min == last_minute && s_indicator_on == last_indicator) return;
-    last_minute = tm_now.tm_min;
-    last_indicator = s_indicator_on;
+     * every second. */
+    if (tm_now.tm_min == s_last_night_min && s_indicator_on == s_last_night_ind) return;
+    s_last_night_min = tm_now.tm_min;
+    s_last_night_ind = s_indicator_on;
 
     clear_canvas();
 
+    /* OLED burn-in protection: shift 8px-aligned origin across 6 safe positions
+     * every 5 minutes so the 7-seg dots never stress the same pixels all night. */
+    static const int8_t SHIFT_X[3] = { -8, 0, 8 };
+    static const int8_t SHIFT_Y[2] = { 0, 8 };
+    int slot = (tm_now.tm_hour * 12 + tm_now.tm_min / 5);
+    int dx = SHIFT_X[slot % 3];
+    int dy = SHIFT_Y[(slot / 3) % 2];
+
     int total_w = SEG_W * 4 + COLON_W + SEG_GAP * 4;
-    int start_x = ((CANVAS_W - total_w) / 2) & ~7; /* force multiple of 8 */
-    int start_y = 0; /* multiple of 8 */
+    int start_x = (((CANVAS_W - total_w) / 2) & ~7) + dx;
+    if (start_x < 0) start_x = 0;
+    if (start_x + total_w > CANVAS_W) start_x = (CANVAS_W - total_w) & ~7;
+    int start_y = dy; /* multiple of 8, 0..16 so digit height 32 fits inside 64 */
 
     int x = start_x;
     draw_seg7_digit(x, start_y, h0, NIGHT_COLOR); x += SEG_W + SEG_GAP;
@@ -264,9 +318,8 @@ void clock_screen_update_time(void)
         return;
     }
 
-    if (ble_indicator_label) {
-        /* The LVGL task owns the actual label visibility.  The main task
-         * only changes the two state flags through set_ble_indicator(). */
+    if (ble_indicator_label && (s_ble_indicator_visible ||
+        !lv_obj_has_flag(ble_indicator_label, LV_OBJ_FLAG_HIDDEN))) {
         const char *alarm = temp_label ? lv_label_get_text(temp_label) : "";
         lv_point_t alarm_size = {0};
         lv_text_get_size(&alarm_size, alarm, &lv_font_station, 0, 0,
@@ -287,10 +340,15 @@ void clock_screen_update_time(void)
     time_t now = time(NULL);
     struct tm tm_now = {0};
     localtime_r(&now, &tm_now);
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%02d:%02d",
-             (unsigned char)tm_now.tm_hour, (unsigned char)tm_now.tm_min);
-    lv_label_set_text(time_label, buf);
+
+    int hm = tm_now.tm_hour * 60 + tm_now.tm_min;
+    if (hm != s_last_day_hm) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%02d:%02d",
+                 (unsigned char)tm_now.tm_hour, (unsigned char)tm_now.tm_min);
+        lv_label_set_text(time_label, buf);
+        s_last_day_hm = hm;
+    }
     lvgl_adapter_unlock();
 }
 
@@ -307,33 +365,10 @@ lv_obj_t *clock_screen_create(lv_obj_t *parent)
     lv_obj_remove_flag(container, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
 
-    canvas_buf = heap_caps_calloc(1, CANVAS_BUF_BYTES, MALLOC_CAP_8BIT);
-    if (!canvas_buf) {
-        ESP_LOGE(TAG, "OOM for packed I4 canvas buffer");
-        lvgl_adapter_unlock();
-        return container;
-    }
-    if (lv_draw_buf_init(&canvas_draw_buf, CANVAS_W, CANVAS_H,
-                         LV_COLOR_FORMAT_I4, CANVAS_STRIDE,
-                         canvas_buf, CANVAS_BUF_BYTES) != LV_RESULT_OK) {
-        ESP_LOGE(TAG, "Failed to initialize packed I4 canvas buffer");
-        heap_caps_free(canvas_buf);
-        canvas_buf = NULL;
-        lvgl_adapter_unlock();
-        return container;
-    }
-    canvas_pixels = lv_draw_buf_goto_xy(&canvas_draw_buf, 0, 0);
-    clear_canvas();
-
-    canvas = lv_canvas_create(container);
-    lv_canvas_set_draw_buf(canvas, &canvas_draw_buf);
-    for (uint8_t i = 0; i < CANVAS_PALETTE_ENTRIES; i++) {
-        uint8_t gray = i * 0x11;
-        lv_canvas_set_palette(canvas, i,
-                              lv_color_to_32(lv_color_make(gray, gray, gray),
-                                             LV_OPA_COVER));
-    }
-    lv_obj_set_pos(canvas, 0, 0);
+    /* Night-mode canvas (~8.2KB) is allocated lazily by ensure_night_canvas()
+     * only when entering night mode, freeing precious internal DRAM in day mode
+     * for Wi-Fi, BLE, and MP3 streaming. */
+    s_last_day_hm = -1;
 
     /* ── Time label (left, big digital-7) ── */
     time_label = lv_label_create(container);
@@ -614,18 +649,27 @@ void clock_screen_set_night_mode(bool enable)
 
     if (enable) {
         ssd1322_set_contrast(0x01); /* dim contrast current */
-        if (canvas) lv_obj_remove_flag(canvas, LV_OBJ_FLAG_HIDDEN);
+        if (container) lv_obj_set_pos(container, 0, 0);
+        if (ensure_night_canvas() && canvas) {
+            lv_obj_remove_flag(canvas, LV_OBJ_FLAG_HIDDEN);
+        }
         if (time_label) lv_obj_add_flag(time_label, LV_OBJ_FLAG_HIDDEN);
         if (weather_label) lv_obj_add_flag(weather_label, LV_OBJ_FLAG_HIDDEN);
         if (temp_label) lv_obj_add_flag(temp_label, LV_OBJ_FLAG_HIDDEN);
         if (station_label) lv_obj_add_flag(station_label, LV_OBJ_FLAG_HIDDEN);
         if (ble_indicator_label) lv_obj_add_flag(ble_indicator_label, LV_OBJ_FLAG_HIDDEN);
+        draw_night_clock();
     } else {
         ssd1322_set_contrast(0x9F); /* restore normal contrast */
-        if (canvas) lv_obj_add_flag(canvas, LV_OBJ_FLAG_HIDDEN);
+        release_night_canvas();     /* reclaim ~8.2KB DRAM for day mode */
+        s_last_day_hm = -1;
         if (time_label) lv_obj_remove_flag(time_label, LV_OBJ_FLAG_HIDDEN);
-        if (weather && weather->valid) {
+        if ((weather && weather->valid) ||
+            (weather_label && lv_label_get_text(weather_label)[0])) {
             if (weather_label) lv_obj_remove_flag(weather_label, LV_OBJ_FLAG_HIDDEN);
+        }
+        if ((weather && weather->valid) ||
+            (temp_label && lv_label_get_text(temp_label)[0])) {
             if (temp_label) lv_obj_remove_flag(temp_label, LV_OBJ_FLAG_HIDDEN);
         }
         if (station_label && lv_label_get_text(station_label)[0]) {
@@ -640,10 +684,6 @@ void clock_screen_set_night_mode(bool enable)
 void clock_screen_deinit(void)
 {
     lvgl_adapter_lock();
-    if (canvas_buf) {
-        heap_caps_free(canvas_buf);
-        canvas_buf = NULL;
-        canvas_pixels = NULL;
-    }
+    release_night_canvas();
     lvgl_adapter_unlock();
 }

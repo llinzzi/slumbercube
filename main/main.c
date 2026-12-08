@@ -18,6 +18,8 @@
 #include "esp_timer.h"
 #include "esp_mac.h"
 #include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
+#include "esp_core_dump.h"
 #include "nvs_flash.h"
 #include <time.h>
 #include <math.h>
@@ -65,6 +67,7 @@ static void log_heap(const char *label)
 #define EVENT_NEXT_TRACK           (1 << 3)
 #define EVENT_NIGHT_TOGGLE         (1 << 4)
 #define EVENT_NTP_SYNC             (1 << 5)
+#define EVENT_SNOOZE               (1 << 6)
 
 /* Forward declaration — the audio path uses sync_pcf85063_after_ntp() and
  * the implementation lives further down in this file. */
@@ -77,10 +80,13 @@ static void ntp_sync_task(void *arg);
 static void start_ntp_sync_task(const char *name);
 #define EVENT_BUTTON_MASK          (EVENT_SLEEP_PENDING | EVENT_AUDIO_TOGGLE | \
                                     EVENT_PROVISIONING_REQUEST | EVENT_NEXT_TRACK | \
-                                    EVENT_NIGHT_TOGGLE | EVENT_NTP_SYNC)
+                                    EVENT_NIGHT_TOGGLE | EVENT_NTP_SYNC | EVENT_SNOOZE)
 
 static TaskHandle_t s_main_task = NULL;  /* set at top of app_main() */
 static TaskHandle_t s_ntp_sync_task = NULL;
+static TaskHandle_t s_net_worker_task = NULL;
+static volatile bool s_net_worker_busy = false;
+static volatile bool s_snooze_requested = false;
 
 static button_handle_t g_btn_right = NULL;
 static button_handle_t g_btn_left = NULL;
@@ -90,9 +96,8 @@ static button_handle_t g_btn_left = NULL;
 static volatile bool s_ignore_wake_button_release = false;
 
 static volatile bool s_audio_playing = false;   /* read by button callbacks AND main loop */
+static volatile bool s_using_fallback_alarm = false;
 static volatile bool s_in_provisioning = false; /* read by button callbacks during captive portal */
-static bool s_audio_pending           = false; /* wifi connecting, start audio when done */
-static int  s_audio_pending_ticks     = 0;     /* timeout counter for pending start */
 static bool s_rtc_alarm_armed          = false; /* set after arm_pcf85063_alarm_wakeup() */
 typedef enum { WAKE_BTN, WAKE_RTC, WAKE_SYS } wake_kind_t;
 static wake_kind_t s_wake_kind = WAKE_SYS;  /* default: cold boot */
@@ -107,6 +112,7 @@ static bool s_normal_mode              = false; /* true only when we reached the
                                                         * until the user actually gets WiFi
                                                         * working. */
 
+#if CONFIG_SERIAL_TEST_COMMANDS
 /* ── USB serial automation commands ────────────────────────────────
  * Send a line through the same USB serial device used for logs:
  *   left     simulate the left button's short press
@@ -114,6 +120,10 @@ static bool s_normal_mode              = false; /* true only when we reached the
  *   help     print this short command list
  * Commands deliberately notify the main task, matching the physical-button
  * path instead of mutating audio or display state from the serial task. */
+static void left_long_press_cb(void *button_handle, void *usr_data);
+static void left_double_click_cb(void *button_handle, void *usr_data);
+static void right_long_press_cb(void *button_handle, void *usr_data);
+
 static void serial_test_handle_command(char *line)
 {
     while (isspace((unsigned char)*line)) line++;
@@ -123,12 +133,29 @@ static void serial_test_handle_command(char *line)
     if (strcasecmp(line, "left") == 0) {
         ESP_LOGI("SERIAL_TEST", "simulate LEFT short press");
         left_short_click_cb(NULL, NULL);
+    } else if (strcasecmp(line, "left_long") == 0) {
+        ESP_LOGI("SERIAL_TEST", "simulate LEFT long press (next track)");
+        left_long_press_cb(NULL, NULL);
+    } else if (strcasecmp(line, "left_double") == 0) {
+        ESP_LOGI("SERIAL_TEST", "simulate LEFT double click (snooze)");
+        left_double_click_cb(NULL, NULL);
     } else if (strcasecmp(line, "right") == 0) {
         ESP_LOGI("SERIAL_TEST", "simulate RIGHT short press (sleep)");
         if (s_in_provisioning) wifi_provisioning_abort();
         if (s_main_task) xTaskNotify(s_main_task, EVENT_SLEEP_PENDING, eSetBits);
+    } else if (strcasecmp(line, "right_long") == 0) {
+        ESP_LOGI("SERIAL_TEST", "simulate RIGHT long press (night toggle)");
+        right_long_press_cb(NULL, NULL);
+    } else if (strcasecmp(line, "status") == 0) {
+        ESP_LOGI("SERIAL_TEST",
+                 "status: normal=%d night=%d wifi=%d playing=%d fallback=%d busy=%d lv_tick=%u flushes=%u io1=%d io3=%d",
+                 s_normal_mode, clock_screen_is_night_time(), wifi_is_connected(),
+                 s_audio_playing, s_using_fallback_alarm, s_net_worker_busy,
+                 (unsigned)lv_tick_get(), (unsigned)lvgl_adapter_get_flush_count(),
+                 gpio_get_level(CONFIG_LEFT_BUTTON_GPIO),
+                 gpio_get_level(CONFIG_RIGHT_BUTTON_GPIO));
     } else if (strcasecmp(line, "help") == 0 || strcmp(line, "?") == 0) {
-        ESP_LOGI("SERIAL_TEST", "commands: left | right | help");
+        ESP_LOGI("SERIAL_TEST", "commands: left | left_long | left_double | right | right_long | status | help");
     } else if (line[0] != '\0') {
         ESP_LOGW("SERIAL_TEST", "unknown command '%s' (use help)", line);
     }
@@ -178,6 +205,9 @@ static void serial_test_init(void)
     }
     ESP_LOGI("SERIAL_TEST", "commands ready: left | right | help");
 }
+#else
+static void serial_test_init(void) {}
+#endif
 
 #if CONFIG_AUDIO_ENABLE && CONFIG_BLE_LIGHT_ENABLE
 static void update_ble_light_status(void)
@@ -659,7 +689,7 @@ static void left_short_click_cb(void *button_handle, void *usr_data)
 #endif
 }
 
-/* 左键 long press: skip to next track. Deinit → fetch /api/esp → play. */
+/* 左键 long press: skip to next track. */
 static void left_long_press_cb(void *button_handle, void *usr_data)
 {
 #if CONFIG_AUDIO_ENABLE
@@ -674,6 +704,214 @@ static void left_long_press_cb(void *button_handle, void *usr_data)
 #endif
 }
 
+/* 左键 double click: Snooze (sleep for CONFIG_SNOOZE_DURATION_MINS minutes). */
+static void left_double_click_cb(void *button_handle, void *usr_data)
+{
+    if (!s_normal_mode) return;
+    ESP_LOGI(TAG, "左键 double click → snooze %d min", CONFIG_SNOOZE_DURATION_MINS);
+    if (s_main_task) xTaskNotify(s_main_task, EVENT_SNOOZE, eSetBits);
+}
+
+#if CONFIG_AUDIO_ENABLE
+typedef enum {
+    NET_JOB_RTC_ALARM = 1,
+    NET_JOB_PLAY      = 2,
+    NET_JOB_NEXT      = 3,
+} net_job_kind_t;
+
+static volatile bool s_worker_cancel = false;
+
+static void cancel_net_worker(void)
+{
+    s_worker_cancel = true;
+    wifi_cancel_connect();
+    audio_request_cancel();
+    for (int i = 0; i < 30 && s_net_worker_busy; i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static void trigger_fallback_alarm_if_needed(void)
+{
+    if (s_worker_cancel) return;
+    agent_config_t acfg;
+    if (agent_config_load(&acfg) == ESP_OK && !acfg.enabled) return;
+
+    const audio_alarm_config_t *srv = audio_get_alarm_config();
+    if (srv && srv->disabled) return;
+
+#if CONFIG_PCF85063_ENABLE
+    if (should_skip_alarm_today()) return;
+#endif
+
+    ESP_LOGW(TAG, "Online RTC alarm unavailable — starting local fallback chime");
+    clock_screen_set_station_name("离线闹铃");
+    if (audio_play_fallback_alarm() == ESP_OK) {
+        clock_screen_set_audio_indicator(true);
+        s_using_fallback_alarm = true;
+        s_audio_playing = true;
+    }
+}
+
+static void net_worker_task(void *arg)
+{
+    net_job_kind_t job = (net_job_kind_t)(uintptr_t)arg;
+    wifi_clear_cancel();
+    audio_clear_cancel();
+
+    if (job == NET_JOB_RTC_ALARM) {
+        /* 1. Check persisted weekend-skip rule even before Wi-Fi */
+        float t = NAN, h = NAN;
+        if (read_indoor_env(&t, &h)) {
+            audio_set_indoor_env(t, h);
+        }
+
+        clock_screen_set_station_name("Connecting WiFi...");
+        wifi_ensure_netif();
+        esp_err_t wrc = wifi_sta_connect(30000);
+        if (s_worker_cancel) goto done;
+
+        if (wrc != ESP_OK && !wifi_is_connected()) {
+            /* Offline resilience: re-arm next eligible day from persisted NVS
+             * rule so we never skip 7 days, then ring local fallback chime. */
+#if CONFIG_PCF85063_ENABLE
+            s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
+#endif
+            clock_screen_set_indoor_full(t, h);
+            trigger_fallback_alarm_if_needed();
+            goto done;
+        }
+
+        if (!wifi_is_time_set()) {
+            wifi_mark_time_set();
+        }
+#if CONFIG_PCF85063_ENABLE
+        start_ntp_sync_task("ntp_sync_w");
+#endif
+        log_heap("wifi_connected");
+
+        if (audio_init() == ESP_OK) {
+            log_heap("audio_init");
+            clock_screen_set_station_name("Fetching weather...");
+            esp_err_t fetch_rc = audio_fetch_api();
+            if (s_worker_cancel) goto done;
+            bool got_weather = (fetch_rc == ESP_OK);
+
+#if CONFIG_PCF85063_ENABLE
+            s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
+#endif
+            const audio_alarm_config_t *acfg = audio_get_alarm_config();
+            if (acfg && acfg->valid) {
+                clock_screen_set_alarm_time(acfg->hour, acfg->minute);
+            }
+
+            bool skip_alarm = false;
+#if CONFIG_PCF85063_ENABLE
+            skip_alarm = should_skip_alarm_today();
+#endif
+            if (skip_alarm) {
+                ESP_LOGI(TAG, "Weekend — alarm suppressed, clock-only wake");
+                clock_screen_set_station_name("Weekend");
+            } else if (fetch_rc == ESP_ERR_NOT_SUPPORTED) {
+                ESP_LOGI(TAG, "Agent disabled by config, clock-only mode");
+                clock_screen_set_station_name(audio_failure_station_name());
+            }
+
+            const weather_data_t *w = audio_get_weather();
+            if (got_weather && w && w->valid) {
+                screens_set_weather_data_ptr(w);
+            }
+            if (!isnan(t)) {
+                clock_screen_set_indoor_env(t, h);
+            }
+            if (got_weather && !skip_alarm) {
+                clock_screen_set_station_name(audio_get_station_name());
+            }
+
+            if (!skip_alarm && fetch_rc != ESP_ERR_NOT_SUPPORTED) {
+                if (audio_radio_url_is_set() && audio_play_url() == ESP_OK) {
+                    clock_screen_set_station_name(audio_get_station_name());
+                    clock_screen_set_audio_indicator(true);
+                    s_audio_playing = true;
+                } else if (!s_worker_cancel) {
+                    trigger_fallback_alarm_if_needed();
+                }
+            }
+        } else {
+            trigger_fallback_alarm_if_needed();
+        }
+    } else if (job == NET_JOB_PLAY) {
+        if (!wifi_is_connected()) {
+            audio_start_playback(true);
+        } else {
+            audio_start_playback(false);
+        }
+    } else if (job == NET_JOB_NEXT) {
+        /* Fast, pop-free track switch: keep I2S & mixer alive instead of
+         * tearing down hardware for 500-1000ms. */
+        audio_stop_track_only();
+        s_audio_playing = false;
+        clock_screen_set_station_name("Next song...");
+
+        if (!wifi_is_connected()) {
+            wifi_ensure_netif();
+            if (wifi_sta_connect(30000) != ESP_OK && !wifi_is_connected()) {
+                clock_screen_set_audio_indicator(false);
+                clock_screen_set_station_name("WiFi failed");
+                goto done;
+            }
+        }
+        if (s_worker_cancel) goto done;
+
+        if (audio_init() == ESP_OK) {
+            esp_err_t fetch_rc = audio_fetch_api();
+            if (s_worker_cancel) goto done;
+            if (fetch_rc == ESP_OK) {
+                apply_weather_and_indoor(audio_get_weather());
+#if CONFIG_PCF85063_ENABLE
+                s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
+#endif
+                const audio_alarm_config_t *acfg = audio_get_alarm_config();
+                if (acfg && acfg->valid) {
+                    clock_screen_set_alarm_time(acfg->hour, acfg->minute);
+                }
+            }
+            if (audio_radio_url_is_set() && audio_play_url() == ESP_OK) {
+                clock_screen_set_station_name(audio_get_station_name());
+                clock_screen_set_audio_indicator(true);
+                s_audio_playing = true;
+            } else if (!s_worker_cancel) {
+                clock_screen_set_audio_indicator(false);
+                clock_screen_set_station_name(audio_failure_station_name());
+            }
+        }
+    }
+
+done:
+    s_net_worker_busy = false;
+    s_net_worker_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static bool start_net_worker(net_job_kind_t job)
+{
+    if (s_net_worker_busy) {
+        ESP_LOGI(TAG, "Net worker already busy, ignoring job %d", (int)job);
+        return false;
+    }
+    s_worker_cancel = false;
+    s_net_worker_busy = true;
+    if (xTaskCreate(net_worker_task, "net_worker", 4096,
+                    (void *)(uintptr_t)job, 2, &s_net_worker_task) != pdPASS) {
+        s_net_worker_busy = false;
+        s_net_worker_task = NULL;
+        ESP_LOGE(TAG, "Failed to create net_worker task");
+        return false;
+    }
+    return true;
+}
+#endif
+
 /* Wipe NVS and reboot. Shared by the main-loop triple-click handler and the
  * boot-time provisioning path (so triple-click during the first-boot
  * captive portal takes effect right after the function returns, not after
@@ -686,7 +924,8 @@ static void do_factory_reset(void)
     ESP_LOGI(TAG, "Factory reset: erasing NVS and rebooting");
 
 #if CONFIG_AUDIO_ENABLE
-    if (s_audio_playing) {
+    cancel_net_worker();
+    if (s_audio_playing || audio_is_fallback_alarm_playing()) {
         audio_stop();
         audio_deinit();
         s_audio_playing = false;
@@ -708,8 +947,15 @@ static void do_factory_reset(void)
 void app_main(void)
 {
     int64_t t_boot = esp_timer_get_time();
-    ESP_LOGI(TAG, "Starting SSD1322 OLED with LVGL, active=%ds", CONFIG_ACTIVE_DURATION_SECS);
+    ESP_LOGI(TAG, "Starting SSD1322 OLED with LVGL, active=%ds, reset_reason=%d",
+             CONFIG_ACTIVE_DURATION_SECS, (int)esp_reset_reason());
     s_main_task = xTaskGetCurrentTaskHandle();
+
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+    if (esp_core_dump_image_check() == ESP_OK) {
+        ESP_LOGW(TAG, "Previous crash coredump detected in flash (inspect via idf.py coredump-info)");
+    }
+#endif
 
     /* Centralised NVS init — called once at boot so every other module
      * can rely on the partition being ready without re-initialising. */
@@ -720,6 +966,12 @@ void app_main(void)
         nvs_err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_err);
+
+#if CONFIG_AUDIO_ENABLE
+    /* Restore last server alarm rule from NVS so offline weekend-skip checks
+     * and next-day alarm re-arming work even when Wi-Fi/server is unreachable. */
+    audio_load_persisted_alarm();
+#endif
 
     /* Detect wake source: WAKE_BTN=右键, WAKE_RTC=alarm, WAKE_SYS=cold-boot */
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
@@ -885,6 +1137,18 @@ void app_main(void)
     ssd1322_display_on();
     int64_t t7 = esp_timer_get_time();
 
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    /* Core hardware (NVS, SSD1322, RTC, LVGL, first frame) initialized cleanly;
+     * confirm this OTA image so the bootloader cancels automatic rollback. */
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state;
+    if (running && esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+        ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_LOGI(TAG, "OTA self-check passed; confirming running partition '%s'", running->label);
+        esp_ota_mark_app_valid_cancel_rollback();
+    }
+#endif
+
     ESP_ERROR_CHECK(lvgl_adapter_start_task());
 
     // Brief settle before sensor I2C (display already rendered)
@@ -954,9 +1218,11 @@ void app_main(void)
         if (err == ESP_OK) {
             iot_button_register_cb(g_btn_left, BUTTON_SINGLE_CLICK, NULL,
                                    left_short_click_cb, NULL);
+            iot_button_register_cb(g_btn_left, BUTTON_DOUBLE_CLICK, NULL,
+                                   left_double_click_cb, NULL);
             iot_button_register_cb(g_btn_left, BUTTON_LONG_PRESS_START, NULL,
                                    left_long_press_cb, NULL);
-            ESP_LOGI(TAG, "左键 on IO%d (short=play/pause, long=next)",
+            ESP_LOGI(TAG, "左键 on IO%d (short=play/pause, double=snooze, long=next)",
                      CONFIG_LEFT_BUTTON_GPIO);
         } else {
             ESP_LOGE(TAG, "左键 init failed on IO%d: %s",
@@ -1095,22 +1361,15 @@ void app_main(void)
                 }
             }
         } else {
-            /* ── RTC alarm wake: full network + weather + auto-play ── */
-            clock_screen_set_station_name("Connecting WiFi...");
-            wifi_ensure_netif();
-            if (wifi_sta_connect(30000) == ESP_OK) {
-                if (!wifi_is_time_set()) {
-                    wifi_mark_time_set();
-                }
-#if CONFIG_PCF85063_ENABLE
-                /* Spawn NTP sync in the background — see the matching
-                 * comment in audio_start_playback(). The RTC alarm-wake
-                 * path should not block the main loop on a 30 s SNTP
-                 * round-trip — audio / button handling stays responsive. */
-                start_ntp_sync_task("ntp_sync_w");
-#endif
-                log_heap("wifi_connected");
+            /* ── RTC alarm wake: dispatch async Wi-Fi + API + audio worker ──
+             * Runs off the main task so buttons (sleep / stop / snooze) stay
+             * immediately responsive even during 30s Wi-Fi or buffer waits. */
+#if CONFIG_AUDIO_ENABLE
+            if (s_normal_mode) {
+                clock_screen_set_indoor_full(s_indoor_t, s_indoor_h);
+                start_net_worker(NET_JOB_RTC_ALARM);
             }
+#endif
         }
     } else {
         /* Night mode — but if no creds are saved, still need provisioning,
@@ -1139,76 +1398,6 @@ void app_main(void)
 #endif
     }
 
-#if CONFIG_AUDIO_ENABLE
-    ESP_LOGI(TAG, "Audio block guard: wake=%d normal=%d night=%d",
-             s_wake_kind, s_normal_mode, clock_screen_is_night_time());
-    if (s_wake_kind == WAKE_RTC && s_normal_mode && !clock_screen_is_night_time()) {
-        /* Read indoor sensor before any network call */
-        float t = 0, h = 0;
-        bool got_indoor = shtc3_read(&t, &h);
-        if (got_indoor) {
-            audio_set_indoor_env(t, h);
-            ESP_LOGI(TAG, "SHTC3: indoor %.1f°C, %.0f%%RH", t, h);
-        }
-
-        if (audio_init() == ESP_OK) {
-            log_heap("audio_init");
-            clock_screen_set_station_name("Fetching weather...");
-            esp_err_t fetch_rc = audio_fetch_api();
-            bool got_weather = (fetch_rc == ESP_OK);
-
-#if CONFIG_PCF85063_ENABLE
-            s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
-#endif
-            /* Show alarm from server response (if valid). The no-network path
-             * reads PCF85063 directly, but the WiFi path must also display it. */
-            {
-                const audio_alarm_config_t *acfg = audio_get_alarm_config();
-                if (acfg && acfg->valid) {
-                    clock_screen_set_alarm_time(acfg->hour, acfg->minute);
-                }
-            }
-
-            /* The weekend flags arrive in this same /api/esp response, so
-             * the decision must happen after audio_fetch_api(). A stale
-             * daily alarm may still wake us once after a settings change;
-             * suppress playback here while arm_pcf85063_alarm_wakeup() moves
-             * the next wake to an eligible weekday. */
-            bool skip_alarm = false;
-#if CONFIG_PCF85063_ENABLE
-            skip_alarm = should_skip_alarm_today();
-#endif
-            if (skip_alarm) {
-                ESP_LOGI(TAG, "Weekend — alarm suppressed, clock-only wake");
-                clock_screen_set_station_name("Weekend");
-            }
-            if (fetch_rc == ESP_ERR_NOT_SUPPORTED) {
-                ESP_LOGI(TAG, "Agent disabled by config, clock-only mode");
-                clock_screen_set_station_name(audio_failure_station_name());
-            }
-
-            const weather_data_t *w = audio_get_weather();
-            if (got_weather && w && w->valid) {
-                screens_set_weather_data_ptr(w);
-            }
-            clock_screen_set_indoor_env(t, h);
-
-            if (got_weather && !skip_alarm) {
-                clock_screen_set_station_name(audio_get_station_name());
-            }
-
-            /* RTC alarm → auto-play. Cold boot → just fetch, no play. */
-            if (!skip_alarm && s_wake_kind == WAKE_RTC && audio_radio_url_is_set()) {
-                if (audio_play_url() == ESP_OK) {
-                    clock_screen_set_station_name(audio_get_station_name());
-                    clock_screen_set_audio_indicator(true);
-                    s_audio_playing = true;
-                }
-            }
-        }
-    }
-#endif
-
     ESP_LOGI(TAG, "Running for %d seconds before sleep, button wakes", CONFIG_ACTIVE_DURATION_SECS);
 
     // ── Main loop: event-driven with 1s tick timeout ──
@@ -1220,8 +1409,28 @@ void app_main(void)
         update_ble_light_status();
 #endif
 
-        /* 右键 short click → sleep */
+        /* 右键 short click → sleep (cancels any in-flight network/audio work) */
         if (notified & EVENT_SLEEP_PENDING) {
+#if CONFIG_AUDIO_ENABLE
+            cancel_net_worker();
+#endif
+            break;
+        }
+
+        /* 左键 double click → Snooze (sleep for CONFIG_SNOOZE_DURATION_MINS min) */
+        if (notified & EVENT_SNOOZE) {
+#if CONFIG_AUDIO_ENABLE
+            cancel_net_worker();
+            audio_stop();
+            s_audio_playing = false;
+            clock_screen_set_audio_indicator(false);
+#endif
+            char snooze_msg[32];
+            snprintf(snooze_msg, sizeof(snooze_msg), "贪睡 %d 分钟",
+                     CONFIG_SNOOZE_DURATION_MINS);
+            clock_screen_set_station_name(snooze_msg);
+            vTaskDelay(pdMS_TO_TICKS(1200));
+            s_snooze_requested = true;
             break;
         }
 
@@ -1240,100 +1449,44 @@ void app_main(void)
 
 #if CONFIG_AUDIO_ENABLE
         /* AUDIO TOGGLE BEFORE NTP: a stop-press must take effect immediately
-         * — the user is standing at the clock and won't tolerate a 3s+
-         * playback-tail as the NTP handler races for the bus. The NTP sync
-         * still runs in the same tick, just after the audio state has
-         * already flipped. */
-        /* 左键 short click → toggle audio (stop = full stop, no resume).
-         * When starting playback, first fetch /api/esp to update alarm & radio. */
+         * — cancel any in-flight connect/buffering or stop active audio. */
         if (notified & EVENT_AUDIO_TOGGLE) {
-            if (s_audio_playing) {
+            if (s_audio_playing || audio_is_fallback_alarm_playing() || s_net_worker_busy) {
+                cancel_net_worker();
                 audio_stop();
                 clock_screen_set_audio_indicator(false);
                 clock_screen_set_station_name("Stopped");
                 s_audio_playing = false;
-            } else if (wifi_is_connected()) {
-                /* audio_start_playback() fetches /api/esp internally
-                 * (via audio_play_url → audio_radio_fetch → audio_fetch_api)
-                 * and applies alarm + weather automatically. */
-                audio_start_playback(false);
+                s_using_fallback_alarm = false;
             } else {
-                wifi_ensure_netif();
-                if (wifi_sta_ensure() == ESP_OK) {
-                    clock_screen_set_station_name("Connecting WiFi...");
-                    clock_screen_set_audio_indicator(true);
-                    s_audio_pending = true;
-                    s_audio_pending_ticks = 0;
-                } else {
-                    clock_screen_set_station_name("WiFi failed");
-                    clock_screen_set_audio_indicator(false);
-                }
+                start_net_worker(NET_JOB_PLAY);
             }
         }
 
-        /* 左键 short click → NTP time sync. Spawning a one-shot background
-         * task keeps the main loop free — the audio stop that accompanies
-         * this same button press (agent-on first-stop path) can take a few
-         * seconds to drain an HTTP audio stream, and stacking another 3 s
-         * SNTP/SYNC delay on top of it tips us past the 5 s task-watchdog.
-         * The main loop is not responsible for the SNTP poll at all; the
-         * helper just kicks it off and exits. */
         if (notified & EVENT_NTP_SYNC) {
             start_ntp_sync_task("ntp_sync");
         }
 
-        /* 左键 long press → next track (skip current, fetch new from /api/esp) */
+        /* 左键 long press → next track (async, I2S kept alive) */
         if (notified & EVENT_NEXT_TRACK) {
             ESP_LOGI(TAG, "Next track requested");
-            if (s_audio_playing) {
-                audio_stop();
+            if (s_net_worker_busy) {
+                cancel_net_worker();
             }
-            audio_deinit();
-            vTaskDelay(pdMS_TO_TICKS(500));
-
-            if (!wifi_is_connected()) {
-                wifi_ensure_netif();
-                wifi_sta_connect(30000);
-            }
-
-            clock_screen_set_station_name("Next song...");
-            if (audio_init() == ESP_OK) {
-                esp_err_t fetch_rc = audio_fetch_api();
-                if (fetch_rc == ESP_OK) {
-                    const weather_data_t *w = audio_get_weather();
-                    float t = 0, h = 0;
-                    bool got_indoor = read_indoor_env(&t, &h);
-                    if (w && w->valid) {
-                        screens_set_weather_data_ptr(w);
-                    }
-                    if (got_indoor) {
-                        audio_set_indoor_env(t, h);
-                        clock_screen_set_indoor_env(t, h);
-                    }
-#if CONFIG_PCF85063_ENABLE
-                    s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
-#endif
-                    /* Update alarm display from server response. */
-                    {
-                        const audio_alarm_config_t *acfg = audio_get_alarm_config();
-                        if (acfg && acfg->valid) {
-                            clock_screen_set_alarm_time(acfg->hour, acfg->minute);
-                        }
-                    }
-                }
-                if (audio_radio_url_is_set()) {
-                    if (audio_play_url() == ESP_OK) {
-                        clock_screen_set_station_name(audio_get_station_name());
-                        clock_screen_set_audio_indicator(true);
-                        s_audio_playing = true;
-                    }
-                }
-            }
+            s_using_fallback_alarm = false;
+            start_net_worker(NET_JOB_NEXT);
         }
 
         /* Auto-advance: when a track finishes, fetch the next song from
-         * /api/esp and continue playing in a loop. */
-        if (s_audio_playing) {
+         * /api/esp asynchronously while keeping I2S & mixer alive. */
+        if (s_audio_playing && s_using_fallback_alarm) {
+            if (!audio_is_fallback_alarm_playing()) {
+                /* Fallback chime finished naturally after max duration */
+                clock_screen_set_audio_indicator(false);
+                s_using_fallback_alarm = false;
+                s_audio_playing = false;
+            }
+        } else if (s_audio_playing && !s_net_worker_busy) {
             int progress = audio_get_progress();
             static int stall_ticks = 0;
             bool track_done = false;
@@ -1354,53 +1507,9 @@ void app_main(void)
 
             if (track_done) {
                 stall_ticks = 0;
-                audio_deinit();
-                ESP_LOGI(TAG, "Audio deinit, fetching next song...");
-                vTaskDelay(pdMS_TO_TICKS(1000));
-
-                /* Time sync is deliberately not part of auto-advance.  It is
-                 * handled by the one-shot NTP worker on the first user stop;
-                 * waiting here used to insert a 30-second silent gap whenever
-                 * SNTP had not been started in this wake cycle. */
-
-                clock_screen_set_station_name("Next song...");
-                if (!wifi_is_connected()) {
-                    wifi_sta_connect(30000);
-                }
-                /* Fetch fresh API data for the next track */
-                if (audio_init() == ESP_OK) {
-                    esp_err_t fc = audio_fetch_api();
-                    if (fc == ESP_OK) {
-                        const weather_data_t *w = audio_get_weather();
-                        float t2 = 0, h2 = 0;
-                        bool gi = read_indoor_env(&t2, &h2);
-                        if (w && w->valid) {
-                            screens_set_weather_data_ptr(w);
-                        }
-                        if (gi) {
-                            audio_set_indoor_env(t2, h2);
-                            clock_screen_set_indoor_env(t2, h2);
-                        }
-#if CONFIG_PCF85063_ENABLE
-                        s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
-#endif
-                        /* Update alarm display from server response. */
-                        const audio_alarm_config_t *acfg2 = audio_get_alarm_config();
-                        if (acfg2 && acfg2->valid) {
-                            clock_screen_set_alarm_time(acfg2->hour, acfg2->minute);
-                        }
-                    }
-                    if (audio_radio_url_is_set()) {
-                        if (audio_play_url() == ESP_OK) {
-                            clock_screen_set_station_name(audio_get_station_name());
-                            clock_screen_set_audio_indicator(true);
-                            s_audio_playing = true;
-                        }
-                    }
-                }
+                start_net_worker(NET_JOB_NEXT);
             }
         }
-
 #endif
 
         /* Refresh indoor temp every 60s — room T/RH time constant is
@@ -1420,32 +1529,16 @@ void app_main(void)
             log_heap("active_loop");
         }
 
-        /* Pending audio start — WiFi was background-started, poll for IP */
-        if (s_audio_pending) {
-            if (wifi_is_connected()) {
-                s_audio_pending = false;
-                /* audio_start_playback() fetches /api/esp internally
-                 * and applies alarm + weather automatically. */
-                audio_start_playback(false);
-            } else if (++s_audio_pending_ticks >= 30) {
-                s_audio_pending = false;
-                clock_screen_set_audio_indicator(false);
-                clock_screen_set_station_name("WiFi failed");
-            }
-        }
-
-        /* Full-screen refresh every second */
-        lvgl_adapter_refr_now();
+        /* Note: lvgl_task already runs lv_timer_handler() + ui_tick() on its
+         * own adaptive schedule — no redundant per-second full flush here. */
     }
 
     ESP_LOGI(TAG, "Time to sleep, turning off display");
     log_heap("pre_sleep");
 
-    /* Stop audio FIRST so the mixer (prio 5) and HTTP download (prio 6)
-     * tasks are fully shut down before we delete the I2S channel and
-     * power down the amp. This avoids a race where the mixer task
-     * could write to a deleted I2S channel during audio_deinit(). */
+    /* Stop any async network worker and audio tasks BEFORE deleting I2S. */
 #if CONFIG_AUDIO_ENABLE
+    cancel_net_worker();
     audio_stop();
     audio_deinit();
 #endif
@@ -1495,47 +1588,53 @@ void app_main(void)
     ESP_LOGW(TAG, "GPIO deep sleep wakeup not supported on this chip, wake by timer only");
 #endif
 
+    if (s_snooze_requested) {
+        uint64_t snooze_us = (uint64_t)CONFIG_SNOOZE_DURATION_MINS * 60ULL * 1000000ULL;
+        esp_sleep_enable_timer_wakeup(snooze_us);
+        ESP_LOGI(TAG, "Snooze armed: timer wakeup in %d min", CONFIG_SNOOZE_DURATION_MINS);
+    } else {
 #if CONFIG_PCF85063_ENABLE
-    /* Fall back to internal RTC timer only when PCF85063 is unavailable;
-     * a server-disabled alarm must NOT auto-wake either.
-     * s_rtc_alarm_armed was set by arm_pcf85063_alarm_wakeup() right after
-     * the /api/esp fetch, not here in the sleep path.
-     * When the agent is disabled entirely, skip ALL automatic wakeup —
-     * the device only wakes on button press. */
-    const audio_alarm_config_t *srv_alarm = audio_get_alarm_config();
-    bool user_disabled = (srv_alarm && srv_alarm->disabled);
-    bool agent_off = false;
-    {
-        agent_config_t acfg;
-        agent_off = (agent_config_load(&acfg) == ESP_OK && !acfg.enabled);
-    }
-    if (!s_rtc_alarm_armed && !user_disabled && !agent_off)
-#endif
-    {
-        /* Only use the internal RTC timer when PCF85063 is absent.
-         * When PCF85063 IS present but the server alarm was invalid,
-         * s_rtc_alarm_armed stays false — skip ALL auto-wakeup.
-         * The alarm comes exclusively from the server; no fallback
-         * to CONFIG_WAKEUP_HOUR/MINUTE. */
-#if CONFIG_PCF85063_ENABLE
-        if (pcf85063_is_present()) {
-            ESP_LOGI(TAG, "No valid server alarm, skipping timer wakeup");
-        } else
+        /* Fall back to internal RTC timer only when PCF85063 is unavailable;
+         * a server-disabled alarm must NOT auto-wake either.
+         * s_rtc_alarm_armed was set by arm_pcf85063_alarm_wakeup() right after
+         * the /api/esp fetch, not here in the sleep path.
+         * When the agent is disabled entirely, skip ALL automatic wakeup —
+         * the device only wakes on button press. */
+        const audio_alarm_config_t *srv_alarm = audio_get_alarm_config();
+        bool user_disabled = (srv_alarm && srv_alarm->disabled);
+        bool agent_off = false;
+        {
+            agent_config_t acfg;
+            agent_off = (agent_config_load(&acfg) == ESP_OK && !acfg.enabled);
+        }
+        if (!s_rtc_alarm_armed && !user_disabled && !agent_off)
 #endif
         {
-            time_t now = time(NULL);
-            struct tm tm_now = {0}; localtime_r(&now, &tm_now);
-            struct tm tm_wake = tm_now;
-            tm_wake.tm_hour = CONFIG_WAKEUP_HOUR;
-            tm_wake.tm_min = CONFIG_WAKEUP_MINUTE;
-            tm_wake.tm_sec = 0;
-            time_t wake_time = mktime(&tm_wake);
-            if (wake_time <= now) wake_time += 24 * 60 * 60;
-            uint64_t sleep_us = (uint64_t)(wake_time - now) * 1000000ULL;
-            esp_sleep_enable_timer_wakeup(sleep_us);
-            ESP_LOGI(TAG, "Timer wakeup in %llu min (%02d:%02d)",
-                     (unsigned long long)(sleep_us / 60000000),
-                     CONFIG_WAKEUP_HOUR, CONFIG_WAKEUP_MINUTE);
+            /* Only use the internal RTC timer when PCF85063 is absent.
+             * When PCF85063 IS present but the server alarm was invalid,
+             * s_rtc_alarm_armed stays false — skip ALL auto-wakeup.
+             * The alarm comes exclusively from the server; no fallback
+             * to CONFIG_WAKEUP_HOUR/MINUTE. */
+#if CONFIG_PCF85063_ENABLE
+            if (pcf85063_is_present()) {
+                ESP_LOGI(TAG, "No valid server alarm, skipping timer wakeup");
+            } else
+#endif
+            {
+                time_t now = time(NULL);
+                struct tm tm_now = {0}; localtime_r(&now, &tm_now);
+                struct tm tm_wake = tm_now;
+                tm_wake.tm_hour = CONFIG_WAKEUP_HOUR;
+                tm_wake.tm_min = CONFIG_WAKEUP_MINUTE;
+                tm_wake.tm_sec = 0;
+                time_t wake_time = mktime(&tm_wake);
+                if (wake_time <= now) wake_time += 24 * 60 * 60;
+                uint64_t sleep_us = (uint64_t)(wake_time - now) * 1000000ULL;
+                esp_sleep_enable_timer_wakeup(sleep_us);
+                ESP_LOGI(TAG, "Timer wakeup in %llu min (%02d:%02d)",
+                         (unsigned long long)(sleep_us / 60000000),
+                         CONFIG_WAKEUP_HOUR, CONFIG_WAKEUP_MINUTE);
+            }
         }
     }
 

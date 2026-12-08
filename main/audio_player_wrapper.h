@@ -76,9 +76,33 @@ void audio_set_indoor_env(float temp_c, float humidity);
  * The source is appended as ?wake=... on all /api/esp requests. */
 void audio_set_wake_source(const char *source);
 
-/* Alarm time from the latest /api/esp response. Returns pointer to static
- * struct. valid=false until the first successful fetch. */
+/* Alarm time from the latest /api/esp response (or NVS-persisted copy loaded
+ * at boot). Returns pointer to static struct. */
 const audio_alarm_config_t *audio_get_alarm_config(void);
+
+/* Load the last persisted server alarm rule from NVS ("alarm_cfg").
+ * Allows offline weekend-skip checks and re-arming the next eligible day
+ * even if an RTC wake cannot reach the server. */
+esp_err_t audio_load_persisted_alarm(void);
+
+/* Local synthesized fallback alarm tone (no Flash audio assets required).
+ * Starts a gentle fade-in dual-tone chime on I2S when an RTC alarm wake
+ * cannot play online audio. Safe to stop via audio_stop_fallback_alarm(). */
+esp_err_t audio_play_fallback_alarm(void);
+void audio_stop_fallback_alarm(void);
+bool audio_is_fallback_alarm_playing(void);
+
+/* Stop active HTTP/decoder playback while keeping the I2S channel & mixer
+ * alive for fast, pop-free track changes (skip / auto-advance). */
+esp_err_t audio_stop_track_only(void);
+
+/* Signal any in-progress audio buffering / API retry loop to abort promptly. */
+void audio_request_cancel(void);
+void audio_clear_cancel(void);
+
+/* Pure-C helper: convert volume percentage (0..100) through a perceptual
+ * logarithmic-like curve into Q15 fixed-point gain (0..32768). */
+uint16_t audio_volume_pct_to_q15(int vol_pct);
 
 #ifdef __cplusplus
 }

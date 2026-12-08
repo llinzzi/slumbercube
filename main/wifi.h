@@ -13,6 +13,10 @@
  * wifi_start_sntp() to start time sync once the link is up. */
 esp_err_t wifi_sta_connect(uint32_t timeout_ms);
 
+/* Interrupt any in-flight wifi_sta_connect() wait (e.g. user pressed sleep). */
+void wifi_cancel_connect(void);
+void wifi_clear_cancel(void);
+
 /* App-layer hook: ensure the SNTP client is running. Idempotent (returns
  * ESP_OK immediately if SNTP was already started). Returns ESP_ERR_INVALID_STATE
  * if wifi hasn't connected yet — sequence wifi_sta_connect() first.

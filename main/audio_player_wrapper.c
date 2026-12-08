@@ -2,6 +2,7 @@
 #include "ble_light_client.h"
 #include "wifi.h"
 #include "agent_config.h"
+#include "product_utils.h"
 #include "shtc3.h"
 #include "audio_mixer.h"
 #include "audio_stream.h"
@@ -9,13 +10,21 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_wifi.h"
 #include "cJSON.h"
+#include "nvs.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#if CONFIG_PCF85063_ENABLE
+#include "pcf85063.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/time.h>
 #include <math.h>
 #include <inttypes.h>
 
@@ -151,6 +160,10 @@ static bool s_i2s_ready = false;
 static bool s_mixer_ready = false;
 static bool s_playback_active = false;  /* true only when playback actually started */
 static volatile bool s_shutting_down = false; /* set by audio_deinit, checked by i2s_write */
+static volatile bool s_cancel_requested = false; /* set by button interrupt to abort waits */
+static TaskHandle_t s_fallback_task = NULL;
+static volatile bool s_fallback_running = false;
+static SemaphoreHandle_t s_fallback_done = NULL;
 static const char *s_status = NULL;
 static int s_content_length = 0;
 
@@ -163,16 +176,47 @@ static weather_data_t s_cached_weather = {0};
 static audio_alarm_config_t s_alarm_config = {0};
 
 
-/* ── Software volume scale (16-bit stereo PCM) ──────────────── */
+/* ── Software volume scale (16-bit stereo PCM) with perceptual curve & fade-in ── */
+static uint32_t s_fade_frames_done = 0;
+static uint32_t s_fade_frames_total = 4410; /* ~100ms soft ramp by default */
+
+static void audio_reset_fade_in(uint32_t fade_ms)
+{
+    s_fade_frames_done = 0;
+    uint32_t frames = (44100u * fade_ms) / 1000u;
+    s_fade_frames_total = frames > 0 ? frames : 1;
+}
+
 static void apply_volume(void *buf, size_t len)
 {
     int vol = (s_radio_volume_pct >= 0) ? s_radio_volume_pct : CONFIG_AUDIO_VOLUME_PCT;
-    if (vol >= 100) return;
+    uint32_t gain_q15 = audio_volume_pct_to_q15(vol);
 
     int16_t *samples = (int16_t *)buf;
     size_t count = len / sizeof(int16_t);
-    for (size_t i = 0; i < count; i++) {
-        samples[i] = (int16_t)((int32_t)samples[i] * vol / 100);
+    if (gain_q15 == 0) {
+        memset(buf, 0, len);
+        return;
+    }
+
+    /* Fast path once fade-in ramp is complete */
+    if (s_fade_frames_done >= s_fade_frames_total) {
+        if (gain_q15 >= 32768u) return;
+        for (size_t i = 0; i < count; i++) {
+            samples[i] = (int16_t)(((int32_t)samples[i] * (int32_t)gain_q15) >> 15);
+        }
+        return;
+    }
+
+    /* Stereo-aware ramp (2 samples per frame) to eliminate turn-on clicks */
+    for (size_t i = 0; i + 1 < count; i += 2) {
+        uint32_t eff_gain = gain_q15;
+        if (s_fade_frames_done < s_fade_frames_total) {
+            eff_gain = (gain_q15 * s_fade_frames_done) / s_fade_frames_total;
+            s_fade_frames_done++;
+        }
+        samples[i]     = (int16_t)(((int32_t)samples[i]     * (int32_t)eff_gain) >> 15);
+        samples[i + 1] = (int16_t)(((int32_t)samples[i + 1] * (int32_t)eff_gain) >> 15);
     }
 }
 
@@ -242,6 +286,46 @@ static esp_err_t mute_fn(AUDIO_PLAYER_MUTE_SETTING setting)
  * Radio JSON API
  * ══════════════════════════════════════════════════════════════ */
 
+/* ── HTTP Date fallback time sync (for networks that block UDP/123) ── */
+static char s_http_date_hdr[48] = {0};
+
+static esp_err_t api_http_event_handler(esp_http_client_event_t *evt)
+{
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
+        if (strcasecmp(evt->header_key, "Date") == 0) {
+            strncpy(s_http_date_hdr, evt->header_value, sizeof(s_http_date_hdr) - 1);
+            s_http_date_hdr[sizeof(s_http_date_hdr) - 1] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
+static void maybe_sync_time_from_http_date(void)
+{
+    if (s_http_date_hdr[0] == '\0' || wifi_is_time_synced()) return;
+
+    time_t http_utc = 0;
+    if (!http_date_parse_gmt(s_http_date_hdr, &http_utc)) return;
+
+    /* Only apply if system clock is unset or drifted by more than 10 seconds */
+    time_t now = time(NULL);
+    int64_t diff = (int64_t)http_utc - (int64_t)now;
+    if (diff < 0) diff = -diff;
+    if (now < 1735689600LL || diff > 10) {
+        struct timeval tv = { .tv_sec = http_utc, .tv_usec = 0 };
+        settimeofday(&tv, NULL);
+        ESP_LOGI(TAG, "Time fallback applied from HTTP Date: %s", s_http_date_hdr);
+#if CONFIG_PCF85063_ENABLE
+        if (pcf85063_is_present()) {
+            pcf85063_sync_from_system();
+        }
+#endif
+    }
+}
+
+/* Static API response buffer to avoid repeated 2KB heap alloc/free churn */
+static char s_api_resp_buf[2048];
+
 /* Fetch /api/esp and return parsed JSON. Caller must cJSON_Delete(root).
  * Retries once after a 2s delay on transient network errors. */
 static esp_err_t audio_http_get_json(cJSON **out_root)
@@ -255,20 +339,25 @@ static esp_err_t audio_http_get_json(cJSON **out_root)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    char *resp_buf = malloc(2048);
-    if (!resp_buf) return ESP_ERR_NO_MEM;
+    char *resp_buf = s_api_resp_buf;
 
     for (int attempt = 0; attempt < 2; attempt++) {
+        if (s_cancel_requested) return ESP_ERR_INVALID_STATE;
         if (attempt > 0) {
             ESP_LOGW(TAG, "Radio: retrying after 2s delay");
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            for (int d = 0; d < 20 && !s_cancel_requested; d++) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            if (s_cancel_requested) return ESP_ERR_INVALID_STATE;
         }
 
+        s_http_date_hdr[0] = '\0';
         int resp_len = 0;
         esp_http_client_config_t cfg = {
             .url = radio_api_url(),
             .timeout_ms = 10000,
             .buffer_size = 512,
+            .event_handler = api_http_event_handler,
         };
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (!client) {
@@ -290,8 +379,9 @@ static esp_err_t audio_http_get_json(cJSON **out_root)
             continue;
         }
 
-        while (resp_len < 2047) {
-            int r = esp_http_client_read(client, resp_buf + resp_len, 2047 - resp_len);
+        while (resp_len < (int)sizeof(s_api_resp_buf) - 1) {
+            int r = esp_http_client_read(client, resp_buf + resp_len,
+                                         sizeof(s_api_resp_buf) - 1 - resp_len);
             if (r <= 0) break;
             resp_len += r;
         }
@@ -300,6 +390,8 @@ static esp_err_t audio_http_get_json(cJSON **out_root)
         int status = esp_http_client_get_status_code(client);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+
+        maybe_sync_time_from_http_date();
 
         if (status != 200 || resp_len == 0) {
             ESP_LOGW(TAG, "Radio: HTTP %d, body=%d bytes", status, resp_len);
@@ -311,12 +403,92 @@ static esp_err_t audio_http_get_json(cJSON **out_root)
             ESP_LOGW(TAG, "Radio: JSON parse failed");
             continue;
         }
-        free(resp_buf);
         return ESP_OK;
     }
 
-    free(resp_buf);
     return ESP_FAIL;
+}
+
+static int json_item_to_int(const cJSON *item)
+{
+    if (!item) return 0;
+    if (cJSON_IsNumber(item)) {
+        return (int)lround(item->valuedouble);
+    }
+    if (cJSON_IsString(item) && item->valuestring) {
+        return atoi(item->valuestring);
+    }
+    return 0;
+}
+
+static void alarm_config_save_if_changed(const audio_alarm_config_t *cfg)
+{
+    if (!cfg || (!cfg->valid && !cfg->disabled)) return;
+
+    static bool s_have_saved = false;
+    static audio_alarm_config_t s_last_saved = {0};
+    if (s_have_saved &&
+        memcmp(&s_last_saved, cfg, sizeof(*cfg)) == 0) {
+        return;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("alarm_cfg", NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_open('alarm_cfg') failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    uint8_t flags = (cfg->valid ? 0x01u : 0u) |
+                    (cfg->disabled ? 0x02u : 0u) |
+                    (cfg->weekend_saturday ? 0x04u : 0u) |
+                    (cfg->weekend_sunday ? 0x08u : 0u);
+    err = nvs_set_u8(handle, "flags", flags);
+    if (err == ESP_OK) err = nvs_set_u8(handle, "hour", cfg->hour);
+    if (err == ESP_OK) err = nvs_set_u8(handle, "minute", cfg->minute);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+
+    if (err == ESP_OK) {
+        s_last_saved = *cfg;
+        s_have_saved = true;
+        ESP_LOGI(TAG, "Alarm persisted to NVS (valid=%d dis=%d %02u:%02u sat=%d sun=%d)",
+                 cfg->valid, cfg->disabled, cfg->hour, cfg->minute,
+                 cfg->weekend_saturday, cfg->weekend_sunday);
+    } else {
+        ESP_LOGW(TAG, "Failed to persist alarm to NVS: %s", esp_err_to_name(err));
+    }
+}
+
+esp_err_t audio_load_persisted_alarm(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("alarm_cfg", NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint8_t flags = 0, hour = 0, minute = 0;
+    err = nvs_get_u8(handle, "flags", &flags);
+    if (err == ESP_OK) err = nvs_get_u8(handle, "hour", &hour);
+    if (err == ESP_OK) err = nvs_get_u8(handle, "minute", &minute);
+    nvs_close(handle);
+
+    if (err != ESP_OK) return err;
+    if (hour > 23 || minute > 59) return ESP_ERR_INVALID_STATE;
+
+    s_alarm_config.valid            = (flags & 0x01u) != 0;
+    s_alarm_config.disabled         = (flags & 0x02u) != 0;
+    s_alarm_config.weekend_saturday = (flags & 0x04u) != 0;
+    s_alarm_config.weekend_sunday   = (flags & 0x08u) != 0;
+    s_alarm_config.hour             = hour;
+    s_alarm_config.minute           = minute;
+
+    ESP_LOGI(TAG, "Loaded persisted alarm: valid=%d dis=%d %02u:%02u sat=%d sun=%d",
+             s_alarm_config.valid, s_alarm_config.disabled,
+             s_alarm_config.hour, s_alarm_config.minute,
+             s_alarm_config.weekend_saturday, s_alarm_config.weekend_sunday);
+    return ESP_OK;
 }
 
 /* Parse only weather from /api/esp JSON. Stores result in s_cached_weather.
@@ -336,10 +508,10 @@ static void audio_parse_weather(cJSON *root)
         cJSON *j_tday   = cJSON_GetObjectItem(j_weather, "textDay");
         cJSON *j_tnight = cJSON_GetObjectItem(j_weather, "textNight");
 
-        d->current  = (j_temp  && (cJSON_IsString(j_temp)  || cJSON_IsNumber(j_temp)))  ? atoi(j_temp->valuestring)  : 0;
-        d->high     = (j_tmax  && (cJSON_IsString(j_tmax)  || cJSON_IsNumber(j_tmax)))  ? atoi(j_tmax->valuestring)  : 0;
-        d->low      = (j_tmin  && (cJSON_IsString(j_tmin)  || cJSON_IsNumber(j_tmin)))  ? atoi(j_tmin->valuestring)  : 0;
-        d->humidity = (j_humid && (cJSON_IsString(j_humid) || cJSON_IsNumber(j_humid))) ? atoi(j_humid->valuestring) : 0;
+        d->current  = json_item_to_int(j_temp);
+        d->high     = json_item_to_int(j_tmax);
+        d->low      = json_item_to_int(j_tmin);
+        d->humidity = json_item_to_int(j_humid);
 
         if (j_text && cJSON_IsString(j_text)) {
             strncpy(d->current_text, j_text->valuestring, sizeof(d->current_text) - 1);
@@ -427,24 +599,23 @@ static void audio_parse_radio(cJSON *root)
  */
 static void audio_parse_alarm(cJSON *root)
 {
-    s_alarm_config.valid    = false;
-    s_alarm_config.disabled = false;
-
     cJSON *j_alarm = cJSON_GetObjectItem(root, "alarm");
     if (!j_alarm || !cJSON_IsObject(j_alarm)) {
-        ESP_LOGW(TAG, "Alarm: missing or not an object in API response");
+        ESP_LOGW(TAG, "Alarm: missing or not an object in API response (keeping previous)");
         return;
     }
 
     cJSON *j_enabled = cJSON_GetObjectItem(j_alarm, "enabled");
     if (!j_enabled || !cJSON_IsBool(j_enabled)) {
-        ESP_LOGW(TAG, "Alarm: 'enabled' field missing or not boolean");
+        ESP_LOGW(TAG, "Alarm: 'enabled' field missing or not boolean (keeping previous)");
         return;
     }
 
-    /* Server explicitly disabled the alarm — record and bail. */
+    /* Server explicitly disabled the alarm — record, persist, and bail. */
     if (cJSON_IsFalse(j_enabled)) {
+        s_alarm_config.valid    = false;
         s_alarm_config.disabled = true;
+        alarm_config_save_if_changed(&s_alarm_config);
         ESP_LOGI(TAG, "Alarm: server disabled");
         return;
     }
@@ -462,6 +633,7 @@ static void audio_parse_alarm(cJSON *root)
     s_alarm_config.hour             = (uint8_t)h;
     s_alarm_config.minute           = (uint8_t)m;
     s_alarm_config.valid            = true;
+    s_alarm_config.disabled         = false;
 
     /* Weekend flags — default to false (skip weekends) if missing. */
     cJSON *j_sat = cJSON_GetObjectItem(j_alarm, "weekend_saturday");
@@ -471,6 +643,7 @@ static void audio_parse_alarm(cJSON *root)
     s_alarm_config.weekend_sunday   = (j_sun && cJSON_IsBool(j_sun) &&
                                        cJSON_IsTrue(j_sun));
 
+    alarm_config_save_if_changed(&s_alarm_config);
     ESP_LOGI(TAG, "Alarm: %02d:%02d (sat=%d sun=%d)",
              h, m, s_alarm_config.weekend_saturday,
              s_alarm_config.weekend_sunday);
@@ -594,10 +767,30 @@ esp_err_t audio_init(void)
 
 static esp_err_t audio_stop_internal(bool turn_off_light);
 
+void audio_request_cancel(void)
+{
+    s_cancel_requested = true;
+}
+
+void audio_clear_cancel(void)
+{
+    s_cancel_requested = false;
+}
+
 static esp_err_t audio_play_url_inner(const char *url)
 {
-    /* Stop any existing playback first */
+    /* Stop any existing playback or local fallback chime first */
+    audio_stop_fallback_alarm();
     audio_stop_internal(false);
+
+    /* Ensure Wi-Fi modem sleep is off during active streaming to prevent stalls */
+    if (wifi_is_connected()) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+
+    /* Gentle fade-in: 3s soft ramp on RTC morning alarm, 150ms on manual play */
+    bool is_rtc_wake = (s_wake_source && strcmp(s_wake_source, "rtc") == 0);
+    audio_reset_fade_in(is_rtc_wake ? 3000 : 150);
 
     s_status = "Connecting...";
     ESP_LOGI(TAG, "Trying: %s", url);
@@ -654,7 +847,7 @@ static esp_err_t audio_play_url_inner(const char *url)
                                          // socket reads are not starved of CPU
     http_cfg.read_timeout_ms      = 30000;  // /audio/local/track can wait for intro buffer
     http_cfg.reconnect_timeout_ms = 1500;
-    http_cfg.enable_auto_reconnect = false;
+    http_cfg.enable_auto_reconnect = true;  /* bounded to 3 retries + Range resume */
     s_http_stream = audio_http_stream_open(&http_cfg);
     if (!s_http_stream) {
         ESP_LOGE(TAG, "http_stream_open failed");
@@ -669,12 +862,23 @@ static esp_err_t audio_play_url_inner(const char *url)
              esp_get_free_heap_size(),
              heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
 
-    /* Wait for initial buffer, then start the decoder.  The MP3 sample rate is
-     * discovered asynchronously from its first frame; the mixer follows that
-     * rate safely while serializing the I2S clock change against writes. */
+    /* Wait for initial buffer, then start the decoder. Abort immediately if
+     * cancelled by user button or if HTTP stream fails permanently. */
     for (int wait = 0; wait < 300; wait++) {
+        if (s_cancel_requested || s_shutting_down) {
+            ESP_LOGI(TAG, "Playback start cancelled while buffering");
+            audio_stop_internal(false);
+            return ESP_ERR_INVALID_STATE;
+        }
+        audio_http_stream_state_t hst = audio_http_stream_get_state(s_http_stream);
         size_t buffered = audio_http_stream_get_buffered_bytes(s_http_stream);
-        if (buffered >= 2048) {
+        if (hst == AUDIO_HTTP_STREAM_STATE_ERROR && buffered == 0) {
+            ESP_LOGW(TAG, "HTTP stream entered ERROR state while buffering");
+            audio_stop_internal(false);
+            s_status = "Network error";
+            return ESP_FAIL;
+        }
+        if (buffered >= 2048 || (hst == AUDIO_HTTP_STREAM_STATE_FINISHED && buffered > 0)) {
             audio_stream_io_handle_t io;
             err = audio_http_stream_get_io(s_http_stream, &io);
             if (err == ESP_OK) {
@@ -771,6 +975,8 @@ esp_err_t audio_play_url(void)
 
 static esp_err_t audio_stop_internal(bool turn_off_light)
 {
+    audio_stop_fallback_alarm();
+
     /* Close HTTP stream first — stops download task from filling the ringbuf.
      * This unblocks the drain in audio_http_stream_close() and lets the task
      * exit cleanly before we delete the decoder that was consuming the data. */
@@ -786,6 +992,12 @@ static esp_err_t audio_stop_internal(bool turn_off_light)
     s_playback_active = false;
     s_content_length = 0;
     s_radio_url[0] = '\0';  /* force re-fetch on next play */
+
+    /* Re-enable Wi-Fi modem sleep when audio is idle to cut heat & power */
+    if (turn_off_light && wifi_is_connected()) {
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    }
+
 #if CONFIG_BLE_LIGHT_ENABLE
     if (turn_off_light) {
         esp_err_t light_err = ble_light_turn_off();
@@ -802,6 +1014,148 @@ static esp_err_t audio_stop_internal(bool turn_off_light)
 esp_err_t audio_stop(void)
 {
     return audio_stop_internal(true);
+}
+
+esp_err_t audio_stop_track_only(void)
+{
+    /* Keep I2S & mixer alive so next track starts without a 1s hardware rebuild
+     * or NS4168 power-cycle pop. */
+    return audio_stop_internal(false);
+}
+
+/* ══════════════════════════════════════════════════════════════
+ * Local synthesized fallback alarm chime (offline reliability)
+ * ══════════════════════════════════════════════════════════════ */
+
+static void fallback_alarm_task(void *arg)
+{
+    (void)arg;
+    /* Pleasant major-chord chime notes (Hz): C5, E5, G5, C6 */
+    static const float NOTE_HZ[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
+    const uint32_t sample_rate = 44100;
+    const uint32_t chunk_frames = 256;
+    int16_t pcm[256 * 2];
+
+    /* Ensure I2S clock is at 44.1 kHz before writing */
+    i2s_reconfig_clk(sample_rate, 16, I2S_SLOT_MODE_STEREO);
+    gpio_set_level(CONFIG_PIN_NS4168_CTRL, 1);
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    const float two_pi = 6.283185307f;
+    const uint32_t max_duration_frames = sample_rate * 180u; /* 3 minutes max */
+    const uint32_t cycle_frames = sample_rate * 3u;          /* 3s chime cycle */
+    const uint32_t note_frames  = sample_rate / 4u;          /* 250ms per note */
+    const uint32_t fadein_frames = sample_rate * 8u;         /* 8s gentle ramp */
+
+    int vol = (s_radio_volume_pct >= 0) ? s_radio_volume_pct : CONFIG_AUDIO_VOLUME_PCT;
+    if (vol < 25) vol = 25; /* Ensure alarm is actually audible even if radio vol was low */
+    uint32_t target_q15 = audio_volume_pct_to_q15(vol);
+    if (target_q15 < 4096u) target_q15 = 4096u;
+
+    uint32_t total_frame = 0;
+    float phase = 0.0f;
+    int last_note_idx = -1;
+
+    ESP_LOGI(TAG, "Local fallback alarm chime started");
+    while (s_fallback_running && total_frame < max_duration_frames) {
+        for (uint32_t f = 0; f < chunk_frames; f++, total_frame++) {
+            uint32_t pos = total_frame % cycle_frames;
+            int16_t sample = 0;
+
+            if (pos < note_frames * 4u) {
+                int note_idx = (int)(pos / note_frames);
+                uint32_t note_pos = pos % note_frames;
+                if (note_idx != last_note_idx) {
+                    phase = 0.0f;
+                    last_note_idx = note_idx;
+                }
+                float t_norm = (float)note_pos / (float)note_frames;
+                /* Soft attack (first 5%) + exponential decay */
+                float env = (t_norm < 0.05f) ? (t_norm / 0.05f) : expf(-3.5f * (t_norm - 0.05f));
+                float global_ramp = (total_frame < fadein_frames)
+                                    ? ((float)total_frame / (float)fadein_frames)
+                                    : 1.0f;
+                float val = sinf(phase) * env * global_ramp * 16000.0f;
+                int32_t scaled = ((int32_t)val * (int32_t)target_q15) >> 15;
+                if (scaled > 32767) scaled = 32767;
+                if (scaled < -32768) scaled = -32768;
+                sample = (int16_t)scaled;
+
+                phase += two_pi * NOTE_HZ[note_idx] / (float)sample_rate;
+                if (phase >= two_pi) phase -= two_pi;
+            } else {
+                last_note_idx = -1;
+            }
+
+            pcm[f * 2]     = sample;
+            pcm[f * 2 + 1] = sample;
+        }
+
+        size_t written = 0;
+        i2s_channel_write(s_i2s_tx_chan, pcm, sizeof(pcm), &written, 100);
+    }
+
+    /* Flush brief silence before muting amp to avoid turn-off click */
+    memset(pcm, 0, sizeof(pcm));
+    size_t written = 0;
+    i2s_channel_write(s_i2s_tx_chan, pcm, sizeof(pcm), &written, 100);
+    gpio_set_level(CONFIG_PIN_NS4168_CTRL, 0);
+
+    ESP_LOGI(TAG, "Local fallback alarm chime stopped");
+    s_fallback_running = false;
+    s_fallback_task = NULL;
+    if (s_fallback_done) xSemaphoreGive(s_fallback_done);
+    vTaskDelete(NULL);
+}
+
+esp_err_t audio_play_fallback_alarm(void)
+{
+    if (s_fallback_running) return ESP_OK;
+
+    /* Ensure mixer is not contending for the I2S TX channel */
+    audio_stop_internal(false);
+    if (s_mixer_ready) {
+        audio_mixer_deinit();
+        s_mixer_ready = false;
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+
+    esp_err_t err = audio_init();
+    if (err != ESP_OK) return err;
+
+    if (!s_fallback_done) {
+        s_fallback_done = xSemaphoreCreateBinary();
+    }
+    if (s_fallback_done) {
+        xSemaphoreTake(s_fallback_done, 0); /* clear any stale token */
+    }
+
+    s_fallback_running = true;
+    if (xTaskCreate(fallback_alarm_task, "alarm_tone", 3072, NULL, 5,
+                    &s_fallback_task) != pdPASS) {
+        s_fallback_running = false;
+        s_fallback_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+void audio_stop_fallback_alarm(void)
+{
+    if (!s_fallback_running && !s_fallback_task) return;
+    s_fallback_running = false;
+    if (s_fallback_done) {
+        xSemaphoreTake(s_fallback_done, pdMS_TO_TICKS(500));
+    } else {
+        for (int i = 0; i < 25 && s_fallback_task != NULL; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+}
+
+bool audio_is_fallback_alarm_playing(void)
+{
+    return s_fallback_running;
 }
 
 const char *audio_get_station_name(void)

@@ -52,6 +52,56 @@ static bool s_wifi_started = false;
 
 #define WIFI_CONNECTED_BIT  BIT0
 #define WIFI_FAIL_BIT       BIT1
+#define WIFI_CANCEL_BIT     BIT2
+
+static bool s_used_fast_hint = false;
+
+static void wifi_hint_save_if_changed(uint8_t channel, const uint8_t bssid[6])
+{
+    if (channel == 0 || channel > 14) return;
+    nvs_handle_t handle;
+    if (nvs_open("wifi_cfg", NVS_READWRITE, &handle) != ESP_OK) return;
+
+    uint8_t old_ch = 0;
+    uint8_t old_bssid[6] = {0};
+    size_t blen = sizeof(old_bssid);
+    bool same = (nvs_get_u8(handle, "ch", &old_ch) == ESP_OK && old_ch == channel &&
+                 nvs_get_blob(handle, "bssid", old_bssid, &blen) == ESP_OK &&
+                 blen == sizeof(old_bssid) && memcmp(old_bssid, bssid, 6) == 0);
+    if (!same) {
+        nvs_set_u8(handle, "ch", channel);
+        nvs_set_blob(handle, "bssid", bssid, 6);
+        nvs_commit(handle);
+        ESP_LOGI(TAG, "Cached AP fast-connect hint: ch=%u", channel);
+    }
+    nvs_close(handle);
+}
+
+static bool wifi_hint_load(uint8_t *out_channel, uint8_t out_bssid[6])
+{
+    nvs_handle_t handle;
+    if (nvs_open("wifi_cfg", NVS_READONLY, &handle) != ESP_OK) return false;
+    uint8_t ch = 0;
+    size_t blen = 6;
+    bool ok = (nvs_get_u8(handle, "ch", &ch) == ESP_OK && ch >= 1 && ch <= 14 &&
+               nvs_get_blob(handle, "bssid", out_bssid, &blen) == ESP_OK && blen == 6);
+    nvs_close(handle);
+    if (ok) *out_channel = ch;
+    return ok;
+}
+
+static void wifi_fallback_to_full_scan(void)
+{
+    wifi_config_t cfg;
+    if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK) {
+        cfg.sta.channel = 0;
+        cfg.sta.bssid_set = false;
+        cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+        esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        ESP_LOGI(TAG, "Fast-connect hint missed; falling back to all-channel scan");
+    }
+    s_used_fast_hint = false;
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
@@ -76,24 +126,26 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGW(TAG, "WIFI_DISCONNECTED reason=%d (rssi=%d) retry=%d",
                  (int)disc->reason, disc->rssi, s_retry_num);
 
-        /* Self-heal: if NVS-saved creds repeatedly fail 4-way handshake, the
-         * password is wrong (or the AP changed). Bouncing the radio for the
-         * full 30s wait buys nothing — nuke NVS and reboot into the captive
-         * portal so the user can re-enter creds. Skip when s_using_nvs_creds
-         * is false (NVS is empty, no creds to try, no menuconfig fallback
-         * anymore) — that case is
-         * already inside the provisioning flow. */
-        if (s_using_nvs_creds && s_retry_num >= 2 &&
+        /* Never wipe NVS on transient AP auth/handshake timeouts: a router
+         * reboot or weak bedside signal would otherwise factory-reset the
+         * clock overnight and erase user Wi-Fi/agent/alarm settings. Fail
+         * cleanly after retries and let the user triple-click if they truly
+         * changed router credentials. */
+        if (s_using_nvs_creds && s_retry_num >= 3 &&
             (disc->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
              disc->reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
              disc->reason == WIFI_REASON_802_1X_AUTH_FAILED ||
              disc->reason == WIFI_REASON_AUTH_FAIL)) {
-            ESP_LOGE(TAG, "NVS creds rejected by AP after %d retries (reason=%d) — "
-                          "erasing NVS and rebooting into provisioning",
+            ESP_LOGE(TAG, "WiFi auth failed after %d retries (reason=%d) — "
+                          "preserving NVS creds and aborting this connect attempt",
                      s_retry_num, (int)disc->reason);
-            nvs_flash_erase();
-            vTaskDelay(pdMS_TO_TICKS(100));
-            esp_restart();
+            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+            return;
+        }
+        if (s_used_fast_hint) {
+            /* Cached channel/BSSID didn't match (e.g. router changed channel
+             * or AP replaced) — switch immediately to all-channel scan. */
+            wifi_fallback_to_full_scan();
         }
         if (s_retry_num < MAX_RETRY) {
             esp_wifi_connect();
@@ -105,6 +157,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+        wifi_ap_record_t ap_info;
+        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+            wifi_hint_save_if_changed(ap_info.primary, ap_info.bssid);
+        }
         s_retry_num = 0;
         s_wifi_connected = true;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
@@ -173,7 +229,12 @@ static void sntp_init_time(void)
      * and the ESP32 itself on the same network. The second entry
      * (time.windows.com) is a public fallback Microsoft runs. */
     esp_sntp_setservername(0, "ntp.aliyun.com");
-    esp_sntp_setservername(1, "ntp1.aliyun.com");
+#if CONFIG_LWIP_SNTP_MAX_SERVERS >= 2
+    esp_sntp_setservername(1, "cn.pool.ntp.org");
+#endif
+#if CONFIG_LWIP_SNTP_MAX_SERVERS >= 3
+    esp_sntp_setservername(2, "time.windows.com");
+#endif
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     /* Default SNTP poll interval is 1 hour — useless for a wake-cycle
      * worker that gives up after 30 s. Reset to 15 s so a single wake
@@ -203,16 +264,34 @@ static bool s_wifi_inited = false;
 
 static esp_err_t wifi_wait_connected(int timeout_ms)
 {
-    int elapsed = 0;
-    const int tick = 100;
-    while (elapsed < timeout_ms) {
-        if (s_wifi_connected) {
-            return ESP_OK;
-        }
-        vTaskDelay(pdMS_TO_TICKS(tick));
-        elapsed += tick;
+    if (s_wifi_connected) return ESP_OK;
+    if (!s_wifi_event_group) return ESP_FAIL;
+
+    EventBits_t bits = xEventGroupWaitBits(
+        s_wifi_event_group,
+        WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_CANCEL_BIT,
+        pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+
+    if (bits & WIFI_CONNECTED_BIT) return ESP_OK;
+    if (bits & WIFI_CANCEL_BIT) {
+        ESP_LOGI(TAG, "WiFi connect wait cancelled");
+        return ESP_ERR_INVALID_STATE;
     }
     return ESP_FAIL;
+}
+
+void wifi_cancel_connect(void)
+{
+    if (s_wifi_event_group) {
+        xEventGroupSetBits(s_wifi_event_group, WIFI_CANCEL_BIT);
+    }
+}
+
+void wifi_clear_cancel(void)
+{
+    if (s_wifi_event_group) {
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CANCEL_BIT);
+    }
 }
 
 /* Non-blocking: init + configure + start the STA radio.
@@ -234,7 +313,9 @@ esp_err_t wifi_sta_ensure(void)
 
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+        /* Default to modem sleep to reduce power & PCB heat; audio streaming
+         * explicitly switches to WIFI_PS_NONE while playing and restores it. */
+        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
 
         esp_event_handler_instance_t instance_any_id;
         esp_event_handler_instance_t instance_got_ip;
@@ -260,24 +341,46 @@ esp_err_t wifi_sta_ensure(void)
 
     s_retry_num     = 0;
     s_wifi_connected = false;
-
-    wifi_config_t wifi_config = {
-        .sta = {
-            .threshold = { .authmode = WIFI_AUTH_WPA2_PSK },
-            .channel    = 1,  /* Skip full channel scan, connect faster */
-        },
-    };
+    s_used_fast_hint = false;
+    if (s_wifi_event_group) {
+        xEventGroupClearBits(s_wifi_event_group,
+                             WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_CANCEL_BIT);
+    }
 
     wifi_creds_t creds;
     if (wifi_creds_load(&creds) == ESP_OK) {
         s_using_nvs_creds = true;
-        strncpy((char *)wifi_config.sta.ssid,     creds.ssid, sizeof(wifi_config.sta.ssid) - 1);
-        strncpy((char *)wifi_config.sta.password, creds.pass, sizeof(wifi_config.sta.password) - 1);
         ESP_LOGI(TAG, "Using NVS creds for SSID:'%s'", creds.ssid);
     } else {
         s_using_nvs_creds = false;
         ESP_LOGW(TAG, "NVS creds missing, refusing to connect without provisioning");
         return ESP_FAIL;
+    }
+
+    wifi_config_t wifi_config = {
+        .sta = {
+            .threshold = {
+                .authmode = (creds.pass[0] == '\0')
+                            ? WIFI_AUTH_OPEN
+                            : WIFI_AUTH_WPA_WPA2_PSK,
+            },
+            .pmf_cfg = { .capable = true, .required = false },
+            .scan_method = WIFI_ALL_CHANNEL_SCAN,
+            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
+        },
+    };
+    strncpy((char *)wifi_config.sta.ssid,     creds.ssid, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, creds.pass, sizeof(wifi_config.sta.password) - 1);
+
+    uint8_t hint_ch = 0;
+    uint8_t hint_bssid[6] = {0};
+    if (wifi_hint_load(&hint_ch, hint_bssid)) {
+        wifi_config.sta.channel = hint_ch;
+        wifi_config.sta.bssid_set = true;
+        memcpy(wifi_config.sta.bssid, hint_bssid, 6);
+        wifi_config.sta.scan_method = WIFI_FAST_SCAN;
+        s_used_fast_hint = true;
+        ESP_LOGI(TAG, "Attempting fast connect on cached channel %u", hint_ch);
     }
 
     if (s_wifi_started) {

@@ -1,9 +1,17 @@
 # Use internal 150kHz RC oscillator (no external 32kHz crystal on this board)
 CONFIG_RTC_CLK_SRC_INT_RC=y
 
-# Use custom 1800K factory partition (binary too large for standard 1500K large partition)
+# Use custom dual-OTA + coredump partition table for 4MB flash
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Production reliability: reboot on task-WDT hang and retain crash coredump in flash
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
 # Audio player
 CONFIG_AUDIO_ENABLE=y
@@ -95,6 +103,7 @@ CONFIG_LV_MEM_SIZE_KILOBYTES=16
 # default DNS server list is empty and every SNTP server-name lookup
 # silently fails. Critical for any feature that uses hostnames.
 CONFIG_LWIP_DNS_SETSERVER_WITH_NETIF=y
+CONFIG_LWIP_SNTP_MAX_SERVERS=3
 
 # mbedTLS: HTTPS is disabled (see above), so shrink TLS buffers to minimum.
 # SSL_IN/OUT buffers are allocated dynamically only when needed; with

@@ -32,4 +32,7 @@ void lvgl_adapter_stop_task(void);
 /* Force a full-screen render from the main task. */
 void lvgl_adapter_refr_now(void);
 
+/* Total number of SPI flushes completed (diagnostic). */
+uint32_t lvgl_adapter_get_flush_count(void);
+
 #endif // LVGL_ADAPTER_H

@@ -2,6 +2,7 @@
 #include "ssd1322_driver.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -14,6 +15,7 @@ static lv_display_t *g_disp = NULL;
 static uint8_t *g_i4_buffer = NULL;
 static SemaphoreHandle_t g_lvgl_mutex = NULL;
 static TaskHandle_t g_lvgl_task_handle = NULL;
+static volatile uint32_t g_flush_count = 0;
 
 #define PARTIAL_SEND_BUF_SIZE 1024
 static uint8_t *g_partial_send_buf = NULL;
@@ -125,12 +127,28 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
         }
     }
 
+    g_flush_count++;
     lv_display_flush_ready(disp);
+}
+
+uint32_t lvgl_adapter_get_flush_count(void)
+{
+    return g_flush_count;
+}
+
+static uint32_t lvgl_tick_get_cb(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
 esp_err_t lvgl_adapter_init(void)
 {
     lv_init();
+    /* LVGL v9 requires an explicit tick callback when built via Kconfig
+     * (main/lv_conf.h is skipped). Without this, lv_tick_get() stays 0
+     * forever so lv_timer_handler() never flushes dirty widgets or runs
+     * marquee/UI timers. */
+    lv_tick_set_cb(lvgl_tick_get_cb);
 
     /* Recursive: ui_tick() runs while the worker owns this mutex and calls
      * public clock_screen helpers which take the same lock. Public helpers
@@ -228,25 +246,33 @@ esp_err_t lvgl_adapter_start_task(void)
 static void lvgl_task(void *arg)
 {
     ESP_LOGI(TAG, "Starting LVGL task");
-    uint32_t count = 0;
+    uint32_t last_ui_tick_ms = lv_tick_get();
     while (1) {
+        uint32_t next_delay_ms = 50;
         if (xSemaphoreTakeRecursive(g_lvgl_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             uint32_t t0 = lv_tick_get();
-            lv_timer_handler();
+            uint32_t lv_next = lv_timer_handler();
             uint32_t dt = lv_tick_elaps(t0);
+            if (lv_tick_elaps(last_ui_tick_ms) >= 1000) {
+                ui_tick();
+                last_ui_tick_ms = lv_tick_get();
+            }
             xSemaphoreGiveRecursive(g_lvgl_mutex);
             if (dt > 200) {
                 ESP_LOGW(TAG, "lv_timer_handler slow: %u ms", (unsigned)dt);
             }
-        }
-        count++;
-        if (count % 100 == 0) {
-            if (xSemaphoreTakeRecursive(g_lvgl_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                ui_tick();
-                xSemaphoreGiveRecursive(g_lvgl_mutex);
+            /* Dynamically adapt sleep interval: fast (~20ms) during marquee
+             * scrolling, relaxed (200ms) when screen is static — cuts CPU
+             * wakeups and PCB self-heating significantly. */
+            if (lv_next < 20) {
+                next_delay_ms = 20;
+            } else if (lv_next > 200) {
+                next_delay_ms = 200;
+            } else {
+                next_delay_ms = lv_next;
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(next_delay_ms));
     }
 }
 

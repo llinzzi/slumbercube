@@ -2,6 +2,7 @@ set(slumbercube_sources
     "config_screen.c"
     "wifi_provisioning.c"
     "alarm_schedule.c"
+    "product_utils.c"
     "main.c"
     "ssd1322_driver.c"
     "lvgl_adapter.c"
@@ -21,7 +22,7 @@ set(slumbercube_requires
     lvgl__lvgl driver esp_driver_usb_serial_jtag esp_netif esp_wifi
     esp_http_server lwip nvs_flash esp_http_client json mbedtls
     esp-audio-player esp_driver_i2s espressif__button esp-libhelix-mp3
-    shtc3 i2c_bus pcf85063 esp_timer
+    shtc3 i2c_bus pcf85063 esp_timer app_update espcoredump
 )
 
 idf_component_register(SRCS ${slumbercube_sources}
