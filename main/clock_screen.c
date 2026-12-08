@@ -2,7 +2,7 @@
 #include "lvgl_adapter.h"
 #include "font_digital.h"
 #include "font_station.h"
-#include "audio_player_wrapper.h"
+#include "agent_api.h"
 #include "ssd1322_driver.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"

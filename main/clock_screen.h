@@ -1,7 +1,7 @@
 #pragma once
 
 #include "lvgl.h"
-#include "audio_player_wrapper.h"
+#include "agent_api.h"
 #include <stdbool.h>
 
 lv_obj_t *clock_screen_create(lv_obj_t *parent);

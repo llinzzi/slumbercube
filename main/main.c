@@ -39,8 +39,9 @@
 #include "driver/i2c_master.h"
 #endif
 
+#include "agent_api.h"
 #if CONFIG_AUDIO_ENABLE
-#include "audio_player_wrapper.h"
+#include "audio_engine.h"
 #if CONFIG_BLE_LIGHT_ENABLE
 #include "ble_light_client.h"
 #endif
@@ -279,7 +280,7 @@ static void apply_pcf85063_time(void)
  * can only be woken by the button in that mode. */
 static bool should_skip_alarm_today(void)
 {
-    const audio_alarm_config_t *srv = audio_get_alarm_config();
+    const agent_alarm_t *srv = agent_api_get_alarm();
     if (!srv || !srv->valid) return false;
     time_t now = time(NULL);
     struct tm tm = {0}; localtime_r(&now, &tm);
@@ -307,7 +308,7 @@ static bool arm_pcf85063_alarm_wakeup(void)
 
     /* Server explicitly disabled the alarm. Clear both the match registers
      * and AIE so a later button/cold boot cannot revive a stale alarm. */
-    const audio_alarm_config_t *srv = audio_get_alarm_config();
+    const agent_alarm_t *srv = agent_api_get_alarm();
     if (srv && srv->disabled) {
         ESP_LOGW(TAG, "PCF85063: server disabled alarm");
         pcf85063_alarm_t disabled = { .enable = false };
@@ -438,12 +439,11 @@ static const char *audio_failure_station_name(void)
 static void apply_weather_and_indoor(const weather_data_t *w);
 
 #if CONFIG_AUDIO_ENABLE
-/* Start audio playback with optional WiFi reconnection and display updates.
- * On failure, updates the display with an error message and clears the
- * audio-playing flag. Returns ESP_OK on success. */
-static esp_err_t audio_start_playback(bool reconnect_wifi)
+/* Fetch /api/esp, apply weather/alarm/indoor UI updates, and start direct
+ * streaming via audio_engine. Returns ESP_OK if audio started. */
+static esp_err_t fetch_and_play_track(bool reconnect_wifi, uint32_t fade_in_ms)
 {
-    if (reconnect_wifi) {
+    if (reconnect_wifi && !wifi_is_connected()) {
         clock_screen_set_station_name("Connecting WiFi...");
         wifi_ensure_netif();
         if (wifi_sta_connect(30000) != ESP_OK && !wifi_is_connected()) {
@@ -454,45 +454,50 @@ static esp_err_t audio_start_playback(bool reconnect_wifi)
         }
     }
 
-    clock_screen_set_station_name("Starting audio...");
-    if (audio_init() != ESP_OK) {
-        clock_screen_set_audio_indicator(false);
-        clock_screen_set_station_name("Audio init failed");
-        s_audio_playing = false;
-        return ESP_FAIL;
+    clock_screen_set_station_name("Fetching radio...");
+    esp_err_t fetch_rc = agent_api_fetch();
+    if (fetch_rc == ESP_ERR_INVALID_STATE) {
+        return ESP_ERR_INVALID_STATE; /* cancelled */
     }
 
-    /* audio_play_url() internally fetches /api/esp (weather + alarm + radio).
-     * Apply weather + alarm AFTER the fetch (so they have fresh data) but
-     * BEFORE checking the return value — so they display even if playback
-     * cannot start (e.g. missing URL, transient network issue). */
-    esp_err_t play_rc = audio_play_url();
+    apply_weather_and_indoor(agent_api_get_weather());
 
-    apply_weather_and_indoor(audio_get_weather());
-
-    {
-        const audio_alarm_config_t *acfg = audio_get_alarm_config();
-        if (acfg && acfg->valid) {
-            clock_screen_set_alarm_time(acfg->hour, acfg->minute);
+    const agent_alarm_t *acfg = agent_api_get_alarm();
+    if (acfg && acfg->valid) {
+        clock_screen_set_alarm_time(acfg->hour, acfg->minute);
 #if CONFIG_PCF85063_ENABLE
-            /* Audio playback does not own the SNTP / RTC sync surface —
-             * that's the NTP worker's job, started by the user's stop
-             * press (or by the RTC alarm-wake path on cold boot). The
-             * arm-alarm step here only writes the wake-time into the
-             * RTC's alarm registers. */
-            s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
+        s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
 #endif
-        }
     }
 
-    if (play_rc != ESP_OK) {
+    if (fetch_rc == ESP_ERR_NOT_SUPPORTED) {
+        clock_screen_set_audio_indicator(false);
+        clock_screen_set_station_name("Agent disabled");
+        s_audio_playing = false;
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    const agent_track_t *trk = agent_api_get_track();
+    if (!trk || !trk->url[0]) {
         clock_screen_set_audio_indicator(false);
         clock_screen_set_station_name(audio_failure_station_name());
         s_audio_playing = false;
         return ESP_FAIL;
     }
 
-    clock_screen_set_station_name(audio_get_station_name());
+    clock_screen_set_station_name("Starting audio...");
+    esp_err_t play_rc = audio_engine_play_url(trk->url, trk->volume_pct, fade_in_ms);
+    if (play_rc != ESP_OK) {
+        if (play_rc != ESP_ERR_INVALID_STATE) {
+            clock_screen_set_audio_indicator(false);
+            clock_screen_set_station_name(audio_failure_station_name());
+        }
+        s_audio_playing = false;
+        return play_rc;
+    }
+
+    const char *title = agent_api_get_display_title();
+    clock_screen_set_station_name(title ? title : "Streaming...");
     clock_screen_set_audio_indicator(true);
     s_audio_playing = true;
     return ESP_OK;
@@ -507,7 +512,7 @@ static void apply_weather_and_indoor(const weather_data_t *w)
     float t = 0, h = 0;
     if (read_indoor_env(&t, &h)) {
         clock_screen_set_indoor_env(t, h);
-        audio_set_indoor_env(t, h);
+        agent_api_set_indoor_env(t, h);
     }
 }
 
@@ -725,8 +730,9 @@ static void cancel_net_worker(void)
 {
     s_worker_cancel = true;
     wifi_cancel_connect();
-    audio_request_cancel();
-    for (int i = 0; i < 30 && s_net_worker_busy; i++) {
+    agent_api_request_cancel();
+    audio_engine_request_cancel();
+    for (int i = 0; i < 40 && s_net_worker_busy; i++) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
@@ -737,7 +743,7 @@ static void trigger_fallback_alarm_if_needed(void)
     agent_config_t acfg;
     if (agent_config_load(&acfg) == ESP_OK && !acfg.enabled) return;
 
-    const audio_alarm_config_t *srv = audio_get_alarm_config();
+    const agent_alarm_t *srv = agent_api_get_alarm();
     if (srv && srv->disabled) return;
 
 #if CONFIG_PCF85063_ENABLE
@@ -746,7 +752,9 @@ static void trigger_fallback_alarm_if_needed(void)
 
     ESP_LOGW(TAG, "Online RTC alarm unavailable — starting local fallback chime");
     clock_screen_set_station_name("离线闹铃");
-    if (audio_play_fallback_alarm() == ESP_OK) {
+    const agent_track_t *trk = agent_api_get_track();
+    int vol = trk ? trk->volume_pct : -1;
+    if (audio_engine_play_fallback(vol) == ESP_OK) {
         clock_screen_set_audio_indicator(true);
         s_using_fallback_alarm = true;
         s_audio_playing = true;
@@ -757,13 +765,13 @@ static void net_worker_task(void *arg)
 {
     net_job_kind_t job = (net_job_kind_t)(uintptr_t)arg;
     wifi_clear_cancel();
-    audio_clear_cancel();
+    agent_api_clear_cancel();
+    audio_engine_clear_cancel();
 
     if (job == NET_JOB_RTC_ALARM) {
-        /* 1. Check persisted weekend-skip rule even before Wi-Fi */
         float t = NAN, h = NAN;
         if (read_indoor_env(&t, &h)) {
-            audio_set_indoor_env(t, h);
+            agent_api_set_indoor_env(t, h);
         }
 
         clock_screen_set_station_name("Connecting WiFi...");
@@ -772,8 +780,6 @@ static void net_worker_task(void *arg)
         if (s_worker_cancel) goto done;
 
         if (wrc != ESP_OK && !wifi_is_connected()) {
-            /* Offline resilience: re-arm next eligible day from persisted NVS
-             * rule so we never skip 7 days, then ring local fallback chime. */
 #if CONFIG_PCF85063_ENABLE
             s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
 #endif
@@ -790,101 +796,57 @@ static void net_worker_task(void *arg)
 #endif
         log_heap("wifi_connected");
 
-        if (audio_init() == ESP_OK) {
-            log_heap("audio_init");
-            clock_screen_set_station_name("Fetching weather...");
-            esp_err_t fetch_rc = audio_fetch_api();
-            if (s_worker_cancel) goto done;
-            bool got_weather = (fetch_rc == ESP_OK);
-
-#if CONFIG_PCF85063_ENABLE
-            s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
-#endif
-            const audio_alarm_config_t *acfg = audio_get_alarm_config();
-            if (acfg && acfg->valid) {
-                clock_screen_set_alarm_time(acfg->hour, acfg->minute);
-            }
-
-            bool skip_alarm = false;
-#if CONFIG_PCF85063_ENABLE
-            skip_alarm = should_skip_alarm_today();
-#endif
-            if (skip_alarm) {
-                ESP_LOGI(TAG, "Weekend — alarm suppressed, clock-only wake");
-                clock_screen_set_station_name("Weekend");
-            } else if (fetch_rc == ESP_ERR_NOT_SUPPORTED) {
-                ESP_LOGI(TAG, "Agent disabled by config, clock-only mode");
-                clock_screen_set_station_name(audio_failure_station_name());
-            }
-
-            const weather_data_t *w = audio_get_weather();
-            if (got_weather && w && w->valid) {
-                screens_set_weather_data_ptr(w);
-            }
-            if (!isnan(t)) {
-                clock_screen_set_indoor_env(t, h);
-            }
-            if (got_weather && !skip_alarm) {
-                clock_screen_set_station_name(audio_get_station_name());
-            }
-
-            if (!skip_alarm && fetch_rc != ESP_ERR_NOT_SUPPORTED) {
-                if (audio_radio_url_is_set() && audio_play_url() == ESP_OK) {
-                    clock_screen_set_station_name(audio_get_station_name());
-                    clock_screen_set_audio_indicator(true);
-                    s_audio_playing = true;
-                } else if (!s_worker_cancel) {
-                    trigger_fallback_alarm_if_needed();
-                }
-            }
-        } else {
-            trigger_fallback_alarm_if_needed();
-        }
-    } else if (job == NET_JOB_PLAY) {
-        if (!wifi_is_connected()) {
-            audio_start_playback(true);
-        } else {
-            audio_start_playback(false);
-        }
-    } else if (job == NET_JOB_NEXT) {
-        /* Fast, pop-free track switch: keep I2S & mixer alive instead of
-         * tearing down hardware for 500-1000ms. */
-        audio_stop_track_only();
-        s_audio_playing = false;
-        clock_screen_set_station_name("Next song...");
-
-        if (!wifi_is_connected()) {
-            wifi_ensure_netif();
-            if (wifi_sta_connect(30000) != ESP_OK && !wifi_is_connected()) {
-                clock_screen_set_audio_indicator(false);
-                clock_screen_set_station_name("WiFi failed");
-                goto done;
-            }
-        }
+        clock_screen_set_station_name("Fetching weather...");
+        esp_err_t fetch_rc = agent_api_fetch();
         if (s_worker_cancel) goto done;
 
-        if (audio_init() == ESP_OK) {
-            esp_err_t fetch_rc = audio_fetch_api();
-            if (s_worker_cancel) goto done;
-            if (fetch_rc == ESP_OK) {
-                apply_weather_and_indoor(audio_get_weather());
 #if CONFIG_PCF85063_ENABLE
-                s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
+        s_rtc_alarm_armed = arm_pcf85063_alarm_wakeup();
 #endif
-                const audio_alarm_config_t *acfg = audio_get_alarm_config();
-                if (acfg && acfg->valid) {
-                    clock_screen_set_alarm_time(acfg->hour, acfg->minute);
-                }
-            }
-            if (audio_radio_url_is_set() && audio_play_url() == ESP_OK) {
-                clock_screen_set_station_name(audio_get_station_name());
+        const agent_alarm_t *acfg = agent_api_get_alarm();
+        if (acfg && acfg->valid) {
+            clock_screen_set_alarm_time(acfg->hour, acfg->minute);
+        }
+
+        bool skip_alarm = false;
+#if CONFIG_PCF85063_ENABLE
+        skip_alarm = should_skip_alarm_today();
+#endif
+        if (skip_alarm) {
+            ESP_LOGI(TAG, "Weekend — alarm suppressed, clock-only wake");
+            clock_screen_set_station_name("Weekend");
+        } else if (fetch_rc == ESP_ERR_NOT_SUPPORTED) {
+            ESP_LOGI(TAG, "Agent disabled by config, clock-only mode");
+            clock_screen_set_station_name("Agent disabled");
+        }
+
+        const weather_data_t *w = agent_api_get_weather();
+        if (fetch_rc == ESP_OK && w && w->valid) {
+            screens_set_weather_data_ptr(w);
+        }
+        if (!isnan(t)) {
+            clock_screen_set_indoor_env(t, h);
+        }
+
+        if (!skip_alarm && fetch_rc != ESP_ERR_NOT_SUPPORTED) {
+            const agent_track_t *trk = agent_api_get_track();
+            if (trk && trk->url[0] &&
+                audio_engine_play_url(trk->url, trk->volume_pct, 3000) == ESP_OK) {
+                const char *title = agent_api_get_display_title();
+                clock_screen_set_station_name(title ? title : "Streaming...");
                 clock_screen_set_audio_indicator(true);
                 s_audio_playing = true;
             } else if (!s_worker_cancel) {
-                clock_screen_set_audio_indicator(false);
-                clock_screen_set_station_name(audio_failure_station_name());
+                trigger_fallback_alarm_if_needed();
             }
         }
+    } else if (job == NET_JOB_PLAY) {
+        fetch_and_play_track(true, 150);
+    } else if (job == NET_JOB_NEXT) {
+        audio_engine_stop(true);
+        s_audio_playing = false;
+        clock_screen_set_station_name("Next song...");
+        fetch_and_play_track(true, 150);
     }
 
 done:
@@ -925,9 +887,8 @@ static void do_factory_reset(void)
 
 #if CONFIG_AUDIO_ENABLE
     cancel_net_worker();
-    if (s_audio_playing || audio_is_fallback_alarm_playing()) {
-        audio_stop();
-        audio_deinit();
+    if (s_audio_playing || audio_engine_is_active()) {
+        audio_engine_deinit();
         s_audio_playing = false;
     }
 #endif
@@ -967,18 +928,16 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(nvs_err);
 
-#if CONFIG_AUDIO_ENABLE
     /* Restore last server alarm rule from NVS so offline weekend-skip checks
      * and next-day alarm re-arming work even when Wi-Fi/server is unreachable. */
-    audio_load_persisted_alarm();
-#endif
+    agent_api_load_persisted_alarm();
 
     /* Detect wake source: WAKE_BTN=右键, WAKE_RTC=alarm, WAKE_SYS=cold-boot */
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     s_wake_kind = WAKE_SYS;
     switch (cause) {
     case ESP_SLEEP_WAKEUP_TIMER:
-        audio_set_wake_source("rtc");
+        agent_api_set_wake_source("rtc");
         s_wake_kind = WAKE_RTC;
         ESP_LOGI(TAG, "Woke from RTC timer");
         break;
@@ -987,7 +946,7 @@ void app_main(void)
         uint64_t wake_pins = esp_sleep_get_gpio_wakeup_status();
         /* Check button FIRST: if 右键 is in the wake mask, user pressed it. */
         if (wake_pins & (1ULL << CONFIG_WAKEUP_GPIO)) {
-            audio_set_wake_source("btn");
+            agent_api_set_wake_source("btn");
             s_wake_kind = WAKE_BTN;
             s_ignore_wake_button_release = true;
             ESP_LOGI(TAG, "Woke from 右键 (mask=0x%llX)", (unsigned long long)wake_pins);
@@ -995,7 +954,7 @@ void app_main(void)
         }
 #if CONFIG_PCF85063_ENABLE
         if (wake_pins & (1ULL << CONFIG_PCF85063_INT_GPIO)) {
-            audio_set_wake_source("rtc");
+            agent_api_set_wake_source("rtc");
             s_wake_kind = WAKE_RTC;
             ESP_LOGI(TAG, "Woke from PCF85063 alarm (IO%d)", CONFIG_PCF85063_INT_GPIO);
             pcf85063_clear_alarm_flag();
@@ -1003,26 +962,26 @@ void app_main(void)
         }
 #endif
         /* Unknown GPIO — treat as button */
-        audio_set_wake_source("btn");
+        agent_api_set_wake_source("btn");
         s_wake_kind = WAKE_BTN;
         ESP_LOGI(TAG, "Woke from unknown GPIO (mask=0x%llX)", (unsigned long long)wake_pins);
         break;
 #else
         /* GPIO deep-sleep wakeup isn't available on this chip — nothing
          * to attribute the wake to. Treat as cold boot. */
-        audio_set_wake_source("sys");
+        agent_api_set_wake_source("sys");
         s_wake_kind = WAKE_SYS;
         ESP_LOGW(TAG, "GPIO wakeup reported but not supported on this chip");
         break;
 #endif
     }
     case ESP_SLEEP_WAKEUP_UNDEFINED:
-        audio_set_wake_source("sys");
+        agent_api_set_wake_source("sys");
         s_wake_kind = WAKE_SYS;
         ESP_LOGI(TAG, "Cold boot");
         break;
     default:
-        audio_set_wake_source("sys");
+        agent_api_set_wake_source("sys");
         s_wake_kind = WAKE_SYS;
         ESP_LOGI(TAG, "Wake cause: %d (unhandled, using sys)", (int)cause);
         break;
@@ -1421,7 +1380,7 @@ void app_main(void)
         if (notified & EVENT_SNOOZE) {
 #if CONFIG_AUDIO_ENABLE
             cancel_net_worker();
-            audio_stop();
+            audio_engine_stop(false);
             s_audio_playing = false;
             clock_screen_set_audio_indicator(false);
 #endif
@@ -1451,9 +1410,10 @@ void app_main(void)
         /* AUDIO TOGGLE BEFORE NTP: a stop-press must take effect immediately
          * — cancel any in-flight connect/buffering or stop active audio. */
         if (notified & EVENT_AUDIO_TOGGLE) {
-            if (s_audio_playing || audio_is_fallback_alarm_playing() || s_net_worker_busy) {
+            if (s_audio_playing || audio_engine_is_active() || s_net_worker_busy) {
                 cancel_net_worker();
-                audio_stop();
+                audio_engine_stop(false);
+                agent_api_clear_track();
                 clock_screen_set_audio_indicator(false);
                 clock_screen_set_station_name("Stopped");
                 s_audio_playing = false;
@@ -1477,36 +1437,20 @@ void app_main(void)
             start_net_worker(NET_JOB_NEXT);
         }
 
-        /* Auto-advance: when a track finishes, fetch the next song from
-         * /api/esp asynchronously while keeping I2S & mixer alive. */
-        if (s_audio_playing && s_using_fallback_alarm) {
-            if (!audio_is_fallback_alarm_playing()) {
-                /* Fallback chime finished naturally after max duration */
-                clock_screen_set_audio_indicator(false);
-                s_using_fallback_alarm = false;
-                s_audio_playing = false;
-            }
-        } else if (s_audio_playing && !s_net_worker_busy) {
-            int progress = audio_get_progress();
-            static int stall_ticks = 0;
-            bool track_done = false;
-
-            if (audio_is_finished()) {
-                const char *name = audio_get_station_name();
-                ESP_LOGI(TAG, "Track finished: '%s', advancing", name ? name : "unknown");
-                track_done = true;
-            } else if (progress >= 100) {
-                stall_ticks++;
-                if (stall_ticks >= 3) {
-                    ESP_LOGW(TAG, "Decoder stalled, force-advancing");
-                    track_done = true;
+        /* Deterministic auto-advance via audio_engine state machine */
+        if (s_audio_playing && !s_net_worker_busy) {
+            audio_engine_state_t ast = audio_engine_get_state();
+            if (s_using_fallback_alarm) {
+                if (ast != AUDIO_ENGINE_FALLBACK) {
+                    clock_screen_set_audio_indicator(false);
+                    s_using_fallback_alarm = false;
+                    s_audio_playing = false;
                 }
-            } else {
-                stall_ticks = 0;
-            }
-
-            if (track_done) {
-                stall_ticks = 0;
+            } else if (ast == AUDIO_ENGINE_FINISHED || ast == AUDIO_ENGINE_ERROR) {
+                const char *title = agent_api_get_display_title();
+                ESP_LOGI(TAG, "Track ended (state=%d): '%s', advancing",
+                         (int)ast, title ? title : "unknown");
+                s_audio_playing = false;
                 start_net_worker(NET_JOB_NEXT);
             }
         }
@@ -1519,7 +1463,7 @@ void app_main(void)
         if (tick % 60 == 0) {
             float t = 0, h = 0;
             if (shtc3_read(&t, &h)) {
-                audio_set_indoor_env(t, h);
+                agent_api_set_indoor_env(t, h);
                 clock_screen_set_indoor_env(t, h);
             }
         }
@@ -1536,11 +1480,10 @@ void app_main(void)
     ESP_LOGI(TAG, "Time to sleep, turning off display");
     log_heap("pre_sleep");
 
-    /* Stop any async network worker and audio tasks BEFORE deleting I2S. */
+    /* Stop any async network worker and audio engine BEFORE deleting I2S. */
 #if CONFIG_AUDIO_ENABLE
     cancel_net_worker();
-    audio_stop();
-    audio_deinit();
+    audio_engine_deinit();
 #endif
 
     /* Stop rendering before releasing the canvas memory it may read. */
@@ -1600,7 +1543,7 @@ void app_main(void)
          * the /api/esp fetch, not here in the sleep path.
          * When the agent is disabled entirely, skip ALL automatic wakeup —
          * the device only wakes on button press. */
-        const audio_alarm_config_t *srv_alarm = audio_get_alarm_config();
+        const agent_alarm_t *srv_alarm = agent_api_get_alarm();
         bool user_disabled = (srv_alarm && srv_alarm->disabled);
         bool agent_off = false;
         {

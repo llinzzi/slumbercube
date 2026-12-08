@@ -3,3 +3,4 @@ dependencies:
   idf:
     version: '>=5.0'
   espressif/button: ^4.1.6
+  espressif/esp_audio_codec: ^2.3.0

@@ -14,14 +14,15 @@ set(slumbercube_sources
     "font_station.c"
     "ui/ui.c"
     "ui/screens.c"
-    "audio_player_wrapper.c"
+    "agent_api.c"
+    "audio_engine.c"
     "ble_light_client.c"
 )
 
 set(slumbercube_requires
     lvgl__lvgl driver esp_driver_usb_serial_jtag esp_netif esp_wifi
     esp_http_server lwip nvs_flash esp_http_client json mbedtls
-    esp-audio-player esp_driver_i2s espressif__button esp-libhelix-mp3
+    espressif__esp_audio_codec esp_ringbuf esp_driver_i2s espressif__button
     shtc3 i2c_bus pcf85063 esp_timer app_update espcoredump
 )
 

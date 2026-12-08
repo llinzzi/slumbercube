@@ -1,14 +1,4 @@
 dependencies:
-  chmorgan/esp-libhelix-mp3:
-    component_hash: cbb76089dc2c5749f7b470e2e70aedc44c9da519e04eb9a67d4c7ec275229e53
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=4.1.0'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.0.3
   espressif/button:
     component_hash: d0afa32f0e50d60bc0c6fc23f7eea98adc6b02cfe70b590bc52c23c506745287
     dependencies:
@@ -24,7 +14,7 @@ dependencies:
       type: service
     version: 4.1.6
   espressif/cmake_utilities:
-    component_hash: 05165f30922b422b4b90c08845e6d449329b97370fbd06309803d8cb539d79e3
+    component_hash: afc935d5a93cda71ce3223b817de128d07484439d585e6fe613bde820e17f36a
     dependencies:
     - name: idf
       require: private
@@ -32,7 +22,17 @@ dependencies:
     source:
       registry_url: https://components.espressif.com
       type: service
-    version: 1.1.1
+    version: 1.4.1
+  espressif/esp_audio_codec:
+    component_hash: 97643cfbc71e68b2bbf6aeaf91d1a5e385ece2accf94660710584c985dd3e1fc
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.7.0
   idf:
     source:
       type: idf
@@ -45,10 +45,10 @@ dependencies:
       type: service
     version: 9.4.0
 direct_dependencies:
-- chmorgan/esp-libhelix-mp3
 - espressif/button
+- espressif/esp_audio_codec
 - idf
 - lvgl/lvgl
-manifest_hash: a362656698bc2925b3506dd6e679c631dcf2b737e405f6c11c92e3dae86d3aa9
+manifest_hash: 5b7bf938c620dda98299fe51e0ff576911cf8c2c3351b19bdac367519779f53a
 target: esp32c3
 version: 2.0.0
