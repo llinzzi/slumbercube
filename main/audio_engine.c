@@ -1,4 +1,5 @@
 #include "audio_engine.h"
+#include "audio_dsp.h"
 #include "ble_light_client.h"
 #include "product_utils.h"
 #include "wifi.h"
@@ -33,6 +34,7 @@ static const char *TAG = "AUDIO_ENG";
 #define AUDIO_HTTP_CHUNK_SIZE   1024
 #define AUDIO_DEC_IN_SIZE       1024
 #define AUDIO_DEC_OUT_INIT_SIZE 4608  /* 1152 stereo 16-bit samples (1 MP3 frame) */
+#define AUDIO_DSP_CHUNK_FRAMES  256   /* 256 stereo 32-bit frames = 2 KB staging */
 #define AUDIO_MAX_RECONNECTS    3
 
 /* EventGroup bits coordinating the 2-task pipeline & fallback chime */
@@ -152,7 +154,7 @@ static void amp_set(bool on)
 static void i2s_flush_silence_and_mute(void)
 {
     if (s_i2s_tx) {
-        int16_t zeros[128 * 2] = {0};
+        int32_t zeros[64 * 2] = {0};
         size_t written = 0;
         i2s_channel_write(s_i2s_tx, zeros, sizeof(zeros), &written, 50);
     }
@@ -179,35 +181,6 @@ static void i2s_ensure_sample_rate(uint32_t rate)
                  (unsigned long)rate, esp_err_to_name(err));
     }
     i2s_channel_enable(s_i2s_tx);
-}
-
-/* In-place stereo Q15 volume scaling with linear fade-in ramp */
-static void apply_pcm_gain(int16_t *pcm, size_t stereo_frames,
-                           uint32_t gain_q15,
-                           uint32_t *fade_done, uint32_t fade_total)
-{
-    if (gain_q15 == 0) {
-        memset(pcm, 0, stereo_frames * 2 * sizeof(int16_t));
-        return;
-    }
-    if (*fade_done >= fade_total) {
-        if (gain_q15 >= 32768u) return;
-        size_t n = stereo_frames * 2;
-        for (size_t i = 0; i < n; i++) {
-            pcm[i] = (int16_t)(((int32_t)pcm[i] * (int32_t)gain_q15) >> 15);
-        }
-        return;
-    }
-
-    for (size_t f = 0; f < stereo_frames; f++) {
-        uint32_t eff = gain_q15;
-        if (*fade_done < fade_total) {
-            eff = (gain_q15 * (*fade_done)) / fade_total;
-            (*fade_done)++;
-        }
-        pcm[f * 2]     = (int16_t)(((int32_t)pcm[f * 2]     * (int32_t)eff) >> 15);
-        pcm[f * 2 + 1] = (int16_t)(((int32_t)pcm[f * 2 + 1] * (int32_t)eff) >> 15);
-    }
 }
 
 /* ── Task 1: HTTP Downloader (prio 6) -> 24 KB RingBuffer ── */
@@ -380,7 +353,7 @@ static void audio_dec_task(void *arg)
     esp_audio_simple_dec_handle_t dec = NULL;
     uint8_t *in_buf = NULL;
     uint8_t *out_buf = NULL;
-    int16_t *mono_buf = NULL;
+    int32_t *i2s_chunk = NULL;
     size_t out_cap = AUDIO_DEC_OUT_INIT_SIZE;
     bool finished_cleanly = false;
     bool decode_error = false;
@@ -430,7 +403,8 @@ static void audio_dec_task(void *arg)
 
     in_buf = malloc(AUDIO_DEC_IN_SIZE);
     out_buf = malloc(out_cap);
-    if (!in_buf || !out_buf) {
+    i2s_chunk = malloc(AUDIO_DSP_CHUNK_FRAMES * 2 * sizeof(int32_t));
+    if (!in_buf || !out_buf || !i2s_chunk) {
         ESP_LOGE(TAG, "Decoder buffer alloc failed");
         decode_error = true;
         goto cleanup;
@@ -442,11 +416,9 @@ static void audio_dec_task(void *arg)
 
     bool info_applied = false;
     uint8_t src_channels = 2;
-    uint32_t fade_done = 0;
-    uint32_t fade_total = 1;
     int eff_vol = (s_volume_pct >= 0) ? s_volume_pct : CONFIG_AUDIO_VOLUME_PCT;
-    uint32_t gain_q15 = audio_volume_pct_to_q15(eff_vol);
-    size_t mono_buf_cap = 0;
+    audio_dsp_t dsp;
+    audio_dsp_init(&dsp, 44100, eff_vol, s_fade_in_ms);
     int consecutive_dec_errs = 0;
 
     /* 4. Direct decode -> DSP -> I2S loop */
@@ -521,9 +493,8 @@ static void audio_dec_task(void *arg)
                         info.sample_rate > 0) {
                         src_channels = (info.channel == 1) ? 1 : 2;
                         i2s_ensure_sample_rate(info.sample_rate);
-                        fade_total = (info.sample_rate * s_fade_in_ms) / 1000u;
-                        if (fade_total == 0) fade_total = 1;
-                        ESP_LOGI(TAG, "PCM started: %lu Hz, %u-bit, %u ch (vol=%d%%)",
+                        audio_dsp_init(&dsp, info.sample_rate, eff_vol, s_fade_in_ms);
+                        ESP_LOGI(TAG, "PCM started: %lu Hz, %u-bit, %u ch -> 32-bit DSP mono (vol=%d%%)",
                                  (unsigned long)info.sample_rate,
                                  info.bits_per_sample, info.channel, eff_vol);
                     }
@@ -533,42 +504,23 @@ static void audio_dec_task(void *arg)
                     s_state = AUDIO_ENGINE_PLAYING;
                 }
 
-                int16_t *pcm_out = NULL;
-                size_t stereo_frames = 0;
+                const int16_t *pcm_in = (const int16_t *)out.buffer;
+                size_t total_frames = out.decoded_size / ((size_t)src_channels * sizeof(int16_t));
+                size_t done = 0;
+                while (done < total_frames && !stop_signaled()) {
+                    size_t n = total_frames - done;
+                    if (n > AUDIO_DSP_CHUNK_FRAMES) n = AUDIO_DSP_CHUNK_FRAMES;
+                    audio_dsp_process(&dsp, pcm_in + done * src_channels, n, src_channels, i2s_chunk);
 
-                if (src_channels == 1) {
-                    size_t mono_samples = out.decoded_size / sizeof(int16_t);
-                    size_t need_bytes = mono_samples * 2 * sizeof(int16_t);
-                    if (need_bytes > mono_buf_cap) {
-                        int16_t *nb = realloc(mono_buf, need_bytes);
-                        if (!nb) {
-                            decode_error = true;
-                            break;
-                        }
-                        mono_buf = nb;
-                        mono_buf_cap = need_bytes;
+                    size_t bytes_to_write = n * 2 * sizeof(int32_t);
+                    size_t offset = 0;
+                    while (offset < bytes_to_write && !stop_signaled()) {
+                        size_t written = 0;
+                        i2s_channel_write(s_i2s_tx, (const uint8_t *)i2s_chunk + offset,
+                                          bytes_to_write - offset, &written, 100);
+                        offset += written;
                     }
-                    const int16_t *src = (const int16_t *)out.buffer;
-                    for (size_t i = 0; i < mono_samples; i++) {
-                        mono_buf[i * 2]     = src[i];
-                        mono_buf[i * 2 + 1] = src[i];
-                    }
-                    pcm_out = mono_buf;
-                    stereo_frames = mono_samples;
-                } else {
-                    pcm_out = (int16_t *)out.buffer;
-                    stereo_frames = out.decoded_size / (2 * sizeof(int16_t));
-                }
-
-                apply_pcm_gain(pcm_out, stereo_frames, gain_q15, &fade_done, fade_total);
-
-                size_t bytes_to_write = stereo_frames * 2 * sizeof(int16_t);
-                size_t offset = 0;
-                while (offset < bytes_to_write && !stop_signaled()) {
-                    size_t written = 0;
-                    i2s_channel_write(s_i2s_tx, (const uint8_t *)pcm_out + offset,
-                                      bytes_to_write - offset, &written, 100);
-                    offset += written;
+                    done += n;
                 }
             }
 
@@ -588,7 +540,7 @@ cleanup:
     if (dec) esp_audio_simple_dec_close(dec);
     free(in_buf);
     free(out_buf);
-    free(mono_buf);
+    free(i2s_chunk);
 
     if (stop_signaled()) {
         s_state = AUDIO_ENGINE_IDLE;
@@ -614,8 +566,8 @@ static void fallback_chime_task(void *arg)
     (void)arg;
     static const float NOTE_HZ[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
     const uint32_t sr = 44100;
-    const uint32_t chunk = 256;
-    int16_t pcm[256 * 2];
+    const uint32_t chunk = 128;
+    int32_t pcm[128 * 2];
 
     i2s_ensure_sample_rate(sr);
     amp_set(true);
@@ -639,7 +591,7 @@ static void fallback_chime_task(void *arg)
     while (!stop_signaled() && total < max_frames) {
         for (uint32_t f = 0; f < chunk; f++, total++) {
             uint32_t pos = total % cycle_frames;
-            int16_t sample = 0;
+            int32_t sample32 = 0;
             if (pos < note_frames * 4u) {
                 int idx = (int)(pos / note_frames);
                 uint32_t np = pos % note_frames;
@@ -652,18 +604,18 @@ static void fallback_chime_task(void *arg)
                 float ramp = (total < fadein_frames)
                              ? ((float)total / (float)fadein_frames)
                              : 1.0f;
-                int32_t v = ((int32_t)(sinf(phase) * env * ramp * 16000.0f) *
-                             (int32_t)target_q15) >> 15;
-                if (v > 32767) v = 32767;
-                if (v < -32768) v = -32768;
-                sample = (int16_t)v;
+                int64_t v = ((int64_t)(sinf(phase) * env * ramp * 16000.0f) *
+                             (int64_t)target_q15) << 1; /* Q16 * Q15 = Q31 */
+                if (v > (int64_t)INT32_MAX) v = INT32_MAX;
+                if (v < (int64_t)INT32_MIN) v = INT32_MIN;
+                sample32 = (int32_t)v;
                 phase += two_pi * NOTE_HZ[idx] / (float)sr;
                 if (phase >= two_pi) phase -= two_pi;
             } else {
                 last_note = -1;
             }
-            pcm[f * 2]     = sample;
-            pcm[f * 2 + 1] = sample;
+            pcm[f * 2]     = sample32;
+            pcm[f * 2 + 1] = sample32;
         }
         size_t written = 0;
         i2s_channel_write(s_i2s_tx, pcm, sizeof(pcm), &written, 100);
@@ -705,7 +657,7 @@ esp_err_t audio_engine_init(void)
 
     i2s_std_config_t std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(44100),
-        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
+        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,
                                                         I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,

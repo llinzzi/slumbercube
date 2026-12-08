@@ -15,6 +15,7 @@ set(slumbercube_sources
     "ui/ui.c"
     "ui/screens.c"
     "agent_api.c"
+    "audio_dsp.c"
     "audio_engine.c"
     "ble_light_client.c"
 )
