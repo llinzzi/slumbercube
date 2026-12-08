@@ -234,7 +234,7 @@ esp_err_t lvgl_adapter_start_task(void)
     /* Priority 3 — below audio mixer (5) and HTTP download (6) so that
      * the blocking SPI flush (~10ms) in lv_timer_handler can't starve the
      * audio decoder and cause I2S underrun stutter. */
-    if (xTaskCreate(lvgl_task, "lvgl_task", 4096, NULL, 3,
+    if (xTaskCreate(lvgl_task, "lvgl_task", 6144, NULL, 3,
                     &g_lvgl_task_handle) != pdPASS) {
         g_lvgl_task_handle = NULL;
         ESP_LOGE(TAG, "Failed to start LVGL task");

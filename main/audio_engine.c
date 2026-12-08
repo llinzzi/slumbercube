@@ -34,7 +34,7 @@ static const char *TAG = "AUDIO_ENG";
 #define AUDIO_HTTP_CHUNK_SIZE   1024
 #define AUDIO_DEC_IN_SIZE       1024
 #define AUDIO_DEC_OUT_INIT_SIZE 4608  /* 1152 stereo 16-bit samples (1 MP3 frame) */
-#define AUDIO_DSP_CHUNK_FRAMES  256   /* 256 stereo 32-bit frames = 2 KB staging */
+#define AUDIO_DSP_CHUNK_FRAMES  256   /* 256 stereo 16-bit frames = 1 KB staging */
 #define AUDIO_MAX_RECONNECTS    3
 
 /* EventGroup bits coordinating the 2-task pipeline & fallback chime */
@@ -154,7 +154,7 @@ static void amp_set(bool on)
 static void i2s_flush_silence_and_mute(void)
 {
     if (s_i2s_tx) {
-        int32_t zeros[64 * 2] = {0};
+        int16_t zeros[128 * 2] = {0};
         size_t written = 0;
         i2s_channel_write(s_i2s_tx, zeros, sizeof(zeros), &written, 50);
     }
@@ -353,7 +353,7 @@ static void audio_dec_task(void *arg)
     esp_audio_simple_dec_handle_t dec = NULL;
     uint8_t *in_buf = NULL;
     uint8_t *out_buf = NULL;
-    int32_t *i2s_chunk = NULL;
+    int16_t *i2s_chunk = NULL;
     size_t out_cap = AUDIO_DEC_OUT_INIT_SIZE;
     bool finished_cleanly = false;
     bool decode_error = false;
@@ -403,7 +403,7 @@ static void audio_dec_task(void *arg)
 
     in_buf = malloc(AUDIO_DEC_IN_SIZE);
     out_buf = malloc(out_cap);
-    i2s_chunk = malloc(AUDIO_DSP_CHUNK_FRAMES * 2 * sizeof(int32_t));
+    i2s_chunk = malloc(AUDIO_DSP_CHUNK_FRAMES * 2 * sizeof(int16_t));
     if (!in_buf || !out_buf || !i2s_chunk) {
         ESP_LOGE(TAG, "Decoder buffer alloc failed");
         decode_error = true;
@@ -494,7 +494,7 @@ static void audio_dec_task(void *arg)
                         src_channels = (info.channel == 1) ? 1 : 2;
                         i2s_ensure_sample_rate(info.sample_rate);
                         audio_dsp_init(&dsp, info.sample_rate, eff_vol, s_fade_in_ms);
-                        ESP_LOGI(TAG, "PCM started: %lu Hz, %u-bit, %u ch -> 32-bit DSP mono (vol=%d%%)",
+                        ESP_LOGI(TAG, "PCM started: %lu Hz, %u-bit, %u ch -> 16-bit DSP mono (vol=%d%%)",
                                  (unsigned long)info.sample_rate,
                                  info.bits_per_sample, info.channel, eff_vol);
                     }
@@ -512,7 +512,7 @@ static void audio_dec_task(void *arg)
                     if (n > AUDIO_DSP_CHUNK_FRAMES) n = AUDIO_DSP_CHUNK_FRAMES;
                     audio_dsp_process(&dsp, pcm_in + done * src_channels, n, src_channels, i2s_chunk);
 
-                    size_t bytes_to_write = n * 2 * sizeof(int32_t);
+                    size_t bytes_to_write = n * 2 * sizeof(int16_t);
                     size_t offset = 0;
                     while (offset < bytes_to_write && !stop_signaled()) {
                         size_t written = 0;
@@ -566,8 +566,8 @@ static void fallback_chime_task(void *arg)
     (void)arg;
     static const float NOTE_HZ[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
     const uint32_t sr = 44100;
-    const uint32_t chunk = 128;
-    int32_t pcm[128 * 2];
+    const uint32_t chunk = 256;
+    int16_t pcm[256 * 2];
 
     i2s_ensure_sample_rate(sr);
     amp_set(true);
@@ -591,7 +591,7 @@ static void fallback_chime_task(void *arg)
     while (!stop_signaled() && total < max_frames) {
         for (uint32_t f = 0; f < chunk; f++, total++) {
             uint32_t pos = total % cycle_frames;
-            int32_t sample32 = 0;
+            int16_t sample = 0;
             if (pos < note_frames * 4u) {
                 int idx = (int)(pos / note_frames);
                 uint32_t np = pos % note_frames;
@@ -604,18 +604,18 @@ static void fallback_chime_task(void *arg)
                 float ramp = (total < fadein_frames)
                              ? ((float)total / (float)fadein_frames)
                              : 1.0f;
-                int64_t v = ((int64_t)(sinf(phase) * env * ramp * 16000.0f) *
-                             (int64_t)target_q15) << 1; /* Q16 * Q15 = Q31 */
-                if (v > (int64_t)INT32_MAX) v = INT32_MAX;
-                if (v < (int64_t)INT32_MIN) v = INT32_MIN;
-                sample32 = (int32_t)v;
+                int32_t v = ((int32_t)(sinf(phase) * env * ramp * 16000.0f) *
+                             (int32_t)target_q15) >> 15;
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                sample = (int16_t)v;
                 phase += two_pi * NOTE_HZ[idx] / (float)sr;
                 if (phase >= two_pi) phase -= two_pi;
             } else {
                 last_note = -1;
             }
-            pcm[f * 2]     = sample32;
-            pcm[f * 2 + 1] = sample32;
+            pcm[f * 2]     = sample;
+            pcm[f * 2 + 1] = sample;
         }
         size_t written = 0;
         i2s_channel_write(s_i2s_tx, pcm, sizeof(pcm), &written, 100);
@@ -657,7 +657,7 @@ esp_err_t audio_engine_init(void)
 
     i2s_std_config_t std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(44100),
-        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,
+        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                         I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,

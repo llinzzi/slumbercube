@@ -134,3 +134,6 @@ CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=512
 # Certificate bundle: keep IDF default — setting to 0 breaks the build
 # (x509_crt_bundle generator requires at least a placeholder cert).
 # HTTPS is disabled so the bundle is never used at runtime.
+
+# Main task renders the first LVGL frame (image draw) before lvgl_task starts
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
